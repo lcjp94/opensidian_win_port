@@ -25,6 +25,7 @@ Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/ze
 | [jpzk/opensidian#359](https://github.com/jpzk/opensidian/pull/359) | canevas : « Back to previous view » après « Zoom to selection » | ouverte |
 | [jpzk/opensidian#360](https://github.com/jpzk/opensidian/pull/360) | canevas : glisser sur le fond déplace la vue, Maj+glisser sélectionne | ouverte |
 | [jpzk/opensidian#361](https://github.com/jpzk/opensidian/pull/361) | `workspace.json` n'est plus réécrit à l'ouverture d'un coffre (attente de 17 s mesurée sous Windows) | ouverte |
+| [jpzk/opensidian#371](https://github.com/jpzk/opensidian/pull/371) | plugins : la fenêtre d'Omnisearch (`.prompt` sans `.modal`) a un fond et ne se ferme plus au clic | ouverte |
 
 Quand une PR est fusionnée chez Morglaf ou l'amont, la retirer de ce tableau. Morglaf/opensidian#1 à #12 sont fusionnées (2026-11-28) ; #13 (icône) est fermée.
 
@@ -40,7 +41,7 @@ Reste ouvert, non traité :
 
 ## Version installée sur le poste
 
-Depuis le 2026-11-28 : branche locale `local/win-dev` (non poussée), worktree `C:\cargo-target\wt\local-dev`, soit `windows` (= `platform-windows` à jour sur `develop`, qui contient #262) + #263 (avec le correctif Windows du chemin du plan 2D) + #359 + #360 + #361 + `contrib/plugin-prompt-modal` (fenêtre d'Omnisearch transparente qui se fermait au moindre clic ; branche partie de `develop`, non publiée, vérifiée dans l'app le 2026-11-28). Windows : 630 + 34 tests. Installateur : Inno Setup 6.7.3 (par utilisateur), `ISCC` comme dans `windows.yml`. L'ancienne branche `local/windows-svg` (worktree `local-svg`) est remplacée.
+Depuis le 2026-11-28 : branche locale `local/win-dev` (non poussée), worktree `C:\cargo-target\wt\local-dev`, soit `windows` (= `platform-windows` à jour sur `develop`, qui contient #262) + #263 (avec le correctif Windows du chemin du plan 2D) + #359 + #360 + #361 + `contrib/plugin-prompt-modal` (fenêtre d'Omnisearch transparente qui se fermait au moindre clic ; #371, vérifiée dans l'app le 2026-11-28). Windows : 630 + 34 tests. Installateur : Inno Setup 6.7.3 (par utilisateur), `ISCC` comme dans `windows.yml`. L'ancienne branche `local/windows-svg` (worktree `local-svg`) est remplacée.
 
 Au premier lancement de cette version, #251 (épinglage du code des plugins) a demandé d'autoriser les 5 plugins du coffre ; c'est autorisé. Mesuré au lancement : `workspace.json` n'est pas réécrit, `read_note` au plus 1,1 ms.
 
