@@ -13,6 +13,8 @@ Base : le portage de Morglaf ([jpzk/opensidian#34](https://github.com/jpzk/opens
 
   Windows : 627 + 34 tests. Linux : 736 tests, CI verte.
 - 2026-11-28 : point d'étape publié sur #34. La CI Windows (#5) a construit, testé (627 + 34) et empaqueté cette pointe ; l'installateur est l'artefact `opensidian-windows-x86_64-unsigned` du run 46120610624 de `lcjp94/opensidian_win_port`. Demandé à Morglaf : faire viser `develop` à #34, et tester avec cet installateur. En attente.
+- 2026-12-01 : #34 vise `develop`. jpzk annonce qu'il testera lui-même la branche sous Windows 11 ; la 0.9.7 sort, la version Windows suit.
+- 2026-12-02 : `develop` (19 commits de plus) fusionné à nouveau dans `platform-windows` (`5726360a`), un seul conflit (liste `invoke_handler` de `main.rs` : `pick_folder` et `boot_progress` gardés). Windows : 637 + 34 tests ; Linux : 746 tests, CI verte. #34 n'est plus en conflit.
 
 Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/zero`, des tubes nommés ou jouent sur les droits Unix (`read250_tests` et quelques autres) sont réservés à Unix. Le renforcement #250 n'a pas encore de test Windows à lui.
 
@@ -20,7 +22,7 @@ Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/ze
 
 | PR | Sujet | État |
 |---|---|---|
-| [jpzk/opensidian#34](https://github.com/jpzk/opensidian/pull/34) | Le portage Windows (branche de Morglaf, que nous menons) | à jour sur `develop` ; vise encore `main` |
+| [jpzk/opensidian#34](https://github.com/jpzk/opensidian/pull/34) | Le portage Windows (branche de Morglaf, que nous menons) | vise `develop`, à jour au 2026-12-02 ; jpzk la testera |
 | [jpzk/opensidian#263](https://github.com/jpzk/opensidian/pull/263) | PDF 3D : avis + lien vers le plan 2D | en relecture chez l'amont |
 | [jpzk/opensidian#359](https://github.com/jpzk/opensidian/pull/359) | canevas : « Back to previous view » après « Zoom to selection » | ouverte |
 | [jpzk/opensidian#360](https://github.com/jpzk/opensidian/pull/360) | canevas : glisser sur le fond déplace la vue, Maj+glisser sélectionne | ouverte |
