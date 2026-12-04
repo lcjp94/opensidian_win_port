@@ -44,9 +44,9 @@ Reste ouvert, non traité :
 
 ## Version installée sur le poste
 
-Depuis le 2026-11-28 : branche locale `local/win-dev` (non poussée), worktree `C:\cargo-target\wt\local-dev`, soit `windows` (= `platform-windows` à jour sur `develop`, qui contient #262) + #263 (avec le correctif Windows du chemin du plan 2D) + #359 + #360 + #361 + `contrib/plugin-prompt-modal` (fenêtre d'Omnisearch transparente qui se fermait au moindre clic ; #371, vérifiée dans l'app le 2026-11-28). Windows : 630 + 34 tests. Installateur : Inno Setup 6.7.3 (par utilisateur), `ISCC` comme dans `windows.yml`. L'ancienne branche `local/windows-svg` (worktree `local-svg`) est remplacée.
+Depuis le 2026-12-04 : branche locale `local/win-dev` (non poussée), worktree `C:\cargo-target\wt\local-dev`, reconstruite sur `windows` (= `develop` de l'amont après 0.9.7, avec le portage `da2c0bb`) + les branches des PR ouvertes, fusionnées telles qu'elles sont sur `fork` : #263, #359, #360, #361, #371. Windows : 775 + 43 tests. Installateur : Inno Setup 6.7.3 (par utilisateur), `ISCC /Qp /DAppVersion=0.9.7 /DAppExe=… /O…` comme dans `windows.yml`, installé en `/VERYSILENT` ; l'exe installé est identique au build (sha256). La version précédente (2026-11-28) reste sous `local/win-dev-old` pour revenir en arrière.
 
-Au premier lancement de cette version, #251 (épinglage du code des plugins) a demandé d'autoriser les 5 plugins du coffre ; c'est autorisé. Mesuré au lancement : `workspace.json` n'est pas réécrit, `read_note` au plus 1,1 ms.
+Pour la refaire : `git switch -C local/win-dev windows`, fusionner les `fork/contrib/*` des PR ouvertes, `cargo test --locked`, `cargo build --release --locked`, puis ISCC et l'installateur (Opensidian fermé).
 
 ## Limites connues (à documenter dans la PR finale)
 
