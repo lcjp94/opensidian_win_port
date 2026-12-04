@@ -24,7 +24,7 @@ Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/ze
 | PR | Sujet | État |
 |---|---|---|
 | [jpzk/opensidian#34](https://github.com/jpzk/opensidian/pull/34) | Le portage Windows (branche de Morglaf, que nous menons) | fermée le 2026-12-04 : fusionnée dans `develop` (`da2c0bb`) |
-| [jpzk/opensidian#263](https://github.com/jpzk/opensidian/pull/263) | PDF 3D : avis + lien vers le plan 2D | en conflit avec `develop` (`main.rs`, `editor.js`) depuis 2026-12-04 |
+| [jpzk/opensidian#263](https://github.com/jpzk/opensidian/pull/263) | PDF 3D : avis + lien vers le plan 2D | à jour sur `develop` (2026-12-04, fusion + chemin du plan 2D en `/` sous Windows + liste du dossier via `vaultfs` pour l'audit #250) ; fusionnable |
 | [jpzk/opensidian#359](https://github.com/jpzk/opensidian/pull/359) | canevas : « Back to previous view » après « Zoom to selection » | ouverte |
 | [jpzk/opensidian#360](https://github.com/jpzk/opensidian/pull/360) | canevas : glisser sur le fond déplace la vue, Maj+glisser sélectionne | ouverte |
 | [jpzk/opensidian#361](https://github.com/jpzk/opensidian/pull/361) | `workspace.json` n'est plus réécrit à l'ouverture d'un coffre (attente de 17 s mesurée sous Windows) | ouverte |
