@@ -1,6 +1,6 @@
 [package]
 name = "opensidian"
-version = "0.9.6"
+version = "0.9.7"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -24,9 +24,7 @@ devui = []
 tauri-build = { version = "2.1", features = [] }
 
 [dependencies]
-# `devtools`: inspector in release too (toggle via F12 / OPENSIDIAN_DEVTOOLS=1).
-# Debug builds already expose it; the feature is what WebView2 needs in --release.
-tauri = { version = "2.5", features = ["devtools"] }
+tauri = { version = "2.5", features = [] }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: unknown keys and opaque entries in .obsidian/bookmarks.json
 # must round-trip in FILE order (goal bmcompat, criterion 4) — indexmap 2.x
@@ -50,6 +48,11 @@ hayro = "=0.7.1"
 #        (was dev-only for builtins.rs; now also shipped). soup3: linux block below
 sha2 = "=0.10.9"
 url = "=2.5.9"
+
+# 098 file history (FR-STORE-04): history keys are NFC like stock ("Café.md" for an
+# NFD file name). NO NEW CRATE: icu_normalizer 2.3.0 (Unicode-3.0) and its data are
+# ALREADY in Cargo.lock (url -> idna -> idna_adapter); `=` pins the locked version.
+icu_normalizer = { version = "=2.3.0", default-features = false, features = ["compiled_data"] }
 
 # goal settings-general — the signed update check (updates.rs) verifies the release
 # SHA256SUMS.asc (OpenPGP, EdDSA) against the embedded pinned key. ONE NEW CRATE:
