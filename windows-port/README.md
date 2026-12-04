@@ -29,6 +29,7 @@ Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/ze
 | [jpzk/opensidian#360](https://github.com/jpzk/opensidian/pull/360) | canevas : glisser sur le fond déplace la vue, Maj+glisser sélectionne | ouverte |
 | [jpzk/opensidian#361](https://github.com/jpzk/opensidian/pull/361) | `workspace.json` n'est plus réécrit à l'ouverture d'un coffre (attente de 17 s mesurée sous Windows) | ouverte |
 | [jpzk/opensidian#371](https://github.com/jpzk/opensidian/pull/371) | plugins : la fenêtre d'Omnisearch (`.prompt` sans `.modal`) a un fond et ne se ferme plus au clic | ouverte |
+| [jpzk/opensidian#446](https://github.com/jpzk/opensidian/pull/446) | Windows : un coffre sur exFAT/FAT32 s'ouvre à nouveau (erreur 87 de `reparse_of`, régression de `da2c0bb`) | ouverte |
 
 Quand une PR est fusionnée chez Morglaf ou l'amont, la retirer de ce tableau. Morglaf/opensidian#1 à #12 sont fusionnées (2026-11-28) ; #13 (icône) est fermée.
 
@@ -44,7 +45,7 @@ Reste ouvert, non traité :
 
 ## Version installée sur le poste
 
-Depuis le 2026-12-04 : branche locale `local/win-dev` (non poussée), worktree `C:\cargo-target\wt\local-dev`, reconstruite sur `windows` (= `develop` de l'amont après 0.9.7, avec le portage `da2c0bb`) + les branches des PR ouvertes, fusionnées telles qu'elles sont sur `fork` : #263, #359, #360, #361, #371, + `contrib/win-exfat` (non publiée : sans elle, `develop` ne lit plus un coffre sur exFAT/FAT32, erreur 87 de `FILE_ATTRIBUTE_TAG_INFO` dans `reparse_of` ; vérifiée dans l'app sur le coffre de D: le 2026-12-04). Windows : 775 + 43 tests. Test exFAT réel : `OPENSIDIAN_TEST_EXFAT_DIR=D:\` puis `cargo test --locked --lib reparse_tags`. Installateur : Inno Setup 6.7.3 (par utilisateur), `ISCC /Qp /DAppVersion=0.9.7 /DAppExe=… /O…` comme dans `windows.yml`, installé en `/VERYSILENT` ; l'exe installé est identique au build (sha256). La version précédente (2026-11-28) reste sous `local/win-dev-old` pour revenir en arrière.
+Depuis le 2026-12-04 : branche locale `local/win-dev` (non poussée), worktree `C:\cargo-target\wt\local-dev`, reconstruite sur `windows` (= `develop` de l'amont après 0.9.7, avec le portage `da2c0bb`) + les branches des PR ouvertes, fusionnées telles qu'elles sont sur `fork` : #263, #359, #360, #361, #371, + `contrib/win-exfat` (#446 : sans elle, `develop` ne lit plus un coffre sur exFAT/FAT32, erreur 87 de `FILE_ATTRIBUTE_TAG_INFO` dans `reparse_of` ; vérifiée dans l'app sur le coffre de D: le 2026-12-04). Windows : 775 + 43 tests. Test exFAT réel : `OPENSIDIAN_TEST_EXFAT_DIR=D:\` puis `cargo test --locked --lib reparse_tags`. Installateur : Inno Setup 6.7.3 (par utilisateur), `ISCC /Qp /DAppVersion=0.9.7 /DAppExe=… /O…` comme dans `windows.yml`, installé en `/VERYSILENT` ; l'exe installé est identique au build (sha256). La version précédente (2026-11-28) reste sous `local/win-dev-old` pour revenir en arrière.
 
 Pour la refaire : `git switch -C local/win-dev windows`, fusionner les `fork/contrib/*` des PR ouvertes, `cargo test --locked`, `cargo build --release --locked`, puis ISCC et l'installateur (Opensidian fermé).
 
