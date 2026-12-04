@@ -1,6 +1,6 @@
 # windows-port — suivi du travail Windows
 
-Base : le portage de Morglaf ([jpzk/opensidian#34](https://github.com/jpzk/opensidian/pull/34)), branche `Morglaf/opensidian:platform-windows`. Flux de travail et règles : `CLAUDE.md` à la racine.
+Base : `develop` de l'amont (`jpzk/opensidian`), où le portage Windows est fusionné depuis le 2026-12-04 (`da2c0bb`). Avant : le portage de Morglaf ([jpzk/opensidian#34](https://github.com/jpzk/opensidian/pull/34), `Morglaf/opensidian:platform-windows`). Flux de travail et règles : `CLAUDE.md` à la racine.
 
 ## Lead du portage
 

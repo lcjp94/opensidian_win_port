@@ -2,30 +2,31 @@
 
 > **Lire aussi `AGENTS.md` (règles de l'amont) avant toute modification.** En cas de conflit, ce fichier prime uniquement pour ce qui concerne Windows.
 
-## 1. Base de travail (depuis le 2026-11-24)
+## 1. Base de travail (depuis le 2026-12-04)
 
-- **Base : le portage de Morglaf**, PR [jpzk/opensidian#34](https://github.com/jpzk/opensidian/pull/34), branche `platform-windows` de `Morglaf/opensidian`, sur **v0.9.6**. Le mainteneur (jpzk) le relit ; Morglaf a accepté nos contributions et nous a proposé de mener le chantier.
-- **Branche de travail : `windows`** (ce dépôt, `lcjp94/opensidian_win_port`) = `morglaf/platform-windows` + nos PR encore ouvertes chez Morglaf, fusionnées + ce fichier et `windows-port/`.
-- **Ancien portage** (v0.9.2, branche `port/windows`) : archivé sous le tag `port-windows-v0.9.2`. C'est la source des pièces à reporter (`windows-port/README.md`, « À reporter »). Son audit complet : `git show port-windows-v0.9.2:windows-port/AUDIT.md`.
-- Application de notes Markdown compatible coffres Obsidian. Rust + **Tauri v2**, frontend **JS pur** dans `ui/` (**pas de npm, pas de bundler**). Crate unique `src-tauri/`. Toolchain **Rust 1.98.0**. Licence GPL-3.0-or-later.
+- **Base : `develop` de l'amont** (`jpzk/opensidian`). Le portage Windows y est fusionné : commit `da2c0bb` (squash de la branche Windows, #34 et nos contributions, plus les correctifs d'audit de jpzk), co-auteurs Morglaf et lai-cheong (`89df36f`). #34 est fermée. La prochaine version après 0.9.7 doit être la première pour Windows.
+- **Branche de travail : `windows`** (ce dépôt, `lcjp94/opensidian_win_port`) = `upstream/develop` + nos PR encore ouvertes, fusionnées + ce fichier et `windows-port/`. Suivi (PR, version installée, limites) : `windows-port/README.md`.
+- **Version installée sur le poste** : branche locale `local/win-dev` (non poussée), copie de travail `C:\cargo-target\wt\local-dev`.
+- **Historique** : la branche `platform-windows` de Morglaf (base du 2026-11-24 au 2026-12-04, contenue dans `develop`) ; l'ancien portage v0.9.2, archivé sous le tag `port-windows-v0.9.2` (audit : `git show port-windows-v0.9.2:windows-port/AUDIT.md`). On ne travaille plus sur l'un ni l'autre.
+- Application de notes Markdown compatible coffres Obsidian. Rust + **Tauri v2**, frontend **JS pur** dans `ui/` (**pas de npm, pas de bundler**). Crate unique `src-tauri/`. Toolchain **Rust 1.98.0** (`rust-toolchain.toml`). Licence GPL-3.0-or-later.
 
 ## 2. Dépôts et remotes
 
 | Remote | Dépôt | Rôle |
 |---|---|---|
-| `origin` | `lcjp94/opensidian_win_port` | ce dépôt : branche `windows`, CI de contrôle `ci/*`, tag d'archive |
+| `upstream` | `jpzk/opensidian` | l'amont et la base : `develop` (contributions), `main` (versions) |
 | `fork` | `lcjp94/opensidian` | fork de jpzk : têtes des PR (`contrib/*`) |
-| `morglaf` | `Morglaf/opensidian` | la base : `platform-windows` |
-| `upstream` | `jpzk/opensidian` | l'amont : `develop` (contributions), `main` (versions) |
+| `origin` | `lcjp94/opensidian_win_port` | ce dépôt : branche `windows`, CI de contrôle `ci/*`, tag d'archive |
+| `morglaf` | `Morglaf/opensidian` | historique seulement (`platform-windows`, contenue dans `develop`) |
 
 ## 3. Flux de travail
 
-1. **Une contribution = une branche `contrib/<sujet>` partant de `morglaf/platform-windows`** (pas de `windows`), petite et indépendante. Commits explicatifs (le *pourquoi*).
-2. Tester sous Windows (§5), puis sous Linux via la CI de contrôle : pousser la branche + `windows-port/contrib-ci.yml` sous `.github/workflows/` sur `origin` en `ci/<sujet>` (branche jetable, jamais dans une PR).
-3. Pousser `contrib/<sujet>` sur `fork`, ouvrir la PR vers `Morglaf/opensidian:platform-windows` (`gh pr create --repo Morglaf/opensidian --base platform-windows --head lcjp94:contrib/<sujet>`). Description : pourquoi, ce qui change, ce qui est vérifié et ce qui ne l'est pas, mention « written with Claude Code and reviewed and tested by me ».
+1. **Une contribution = une branche `contrib/<sujet>` partant de `upstream/develop`** (pas de `windows`), petite et indépendante. Commits explicatifs (le *pourquoi*). Avant de commencer : `git fetch upstream`.
+2. Tester sous Windows (§5), puis sous Linux via la CI de contrôle : pousser la branche + `windows-port/contrib-ci.yml` sous `.github/workflows/` sur `origin` en `ci/<sujet>` (branche jetable, jamais dans une PR ; la supprimer ensuite). La CI Windows de l'amont (`windows.yml`) ne tourne pas sur les PR (déclenchement manuel seulement) : le test sous Windows est le nôtre.
+3. Pousser `contrib/<sujet>` sur `fork`, ouvrir la PR vers `jpzk/opensidian:develop` (`gh pr create --repo jpzk/opensidian --base develop --head lcjp94:contrib/<sujet>`). Description : pourquoi, ce qui change, ce qui est vérifié et ce qui ne l'est pas, mention « written with Claude Code and reviewed and tested by me ». Ajouter la PR au tableau de `windows-port/README.md`.
 4. Fusionner la branche dans `windows` (`git merge --no-ff`) pour continuer à travailler avec.
-5. **Quand Morglaf met à jour sa branche** : `git fetch morglaf` puis `git merge morglaf/platform-windows` dans `windows`. Une fois une de nos PR fusionnée chez lui, sa branche la contient déjà : rien à faire.
-6. **Correctif générique** (pas propre à Windows) : PR vers `jpzk/opensidian:develop`, branche partant de `upstream/develop`.
+5. **Quand `develop` avance** : `git fetch upstream` puis `git merge upstream/develop` dans `windows`. Une PR en conflit se met à jour par **fusion** de `upstream/develop` dans sa branche (pas de rebase : les relectures en cours gardent leurs repères), puis tests Windows + CI Linux avant de pousser. Une PR fusionnée chez l'amont est déjà dans `develop` : la retirer du tableau.
+6. Après une fusion de `develop`, compiler et tester aussitôt sous Windows : `develop` ajoute du code Unix qui fusionne sans conflit textuel, et l'audit des lectures de #250 (`read250_tests`, Unix seulement) refuse tout accès au coffre hors `vaultfs` : la CI Linux le vérifie.
 7. Ne rien publier (commentaire, PR, ticket) au nom de l'utilisateur sans son accord explicite.
 
 ## 4. Règles (issues d'AGENTS.md, à respecter)
@@ -57,5 +58,7 @@ cargo test --locked
 ## 6. Pièges connus
 
 - WebView2 sert les schémas personnalisés en `http://<schéma>.localhost/` : CSP et URL côté `ui/` en tiennent compte.
-- `cargo clippy --all-targets` s'arrête sur `consent.rs` (`while !state.done`), code de la base, signalé à Morglaf dans sa PR #2.
+- `cargo clippy --all-targets` s'arrêtait sous Windows sur la boucle `while !state.done` du dialogue de confirmation (signalé à Morglaf, sa PR #2). Elle est maintenant dans `consent_dialog_win.rs` ; état sur `develop` non revérifié.
 - Les tests `listtoggle` / `procstdio` utilisent JavaScriptCore : Linux seulement.
+- Accès au coffre : passer par `vaultfs` (`Vault::read`, `open_read`, `walk_tree`, `rel_slash` pour un chemin en `/`), jamais `fs::read_dir` / `fs::read` sur un chemin du coffre (audit #250).
+- Une copie de travail ancienne peut avoir ses fichiers en CRLF (tests « byte-wise » en échec) : `git ls-files --eol` pour le voir, puis recharger comme au §5 (après avoir committé).
