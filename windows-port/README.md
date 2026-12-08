@@ -19,6 +19,7 @@ Base : `develop` de l'amont (`jpzk/opensidian`), où le portage Windows est fusi
 - 2026-12-06 : [#446](https://github.com/jpzk/opensidian/pull/446) (coffre sur exFAT/FAT32 : erreur 87 de `reparse_of`, régression de `da2c0bb`) approuvée et fusionnée par jpzk.
 - 2026-12-07 : **0.9.8, première version avec Windows** (installateur `opensidian-0.9.8-windows-x86_64-unsigned-setup.exe`, section Windows dans le README de l'amont) ; elle contient #446. jpzk demande sur #446 si `develop` fonctionne chez nous.
 - 2026-12-08 : `develop` (`5f2d5b0`, même code d'app que 0.9.8) compilé et testé ici : 776 + 45 tests verts, dont le test exFAT réel sur D: ; l'app ouvre le coffre de D: (liste, notes, graphe), aucune erreur dans la trace OTEL.
+- 2026-12-08 : lancement mesuré sur le coffre de D: (trace OTEL, 3 lancements alternés de chaque build, sans interaction). `develop` réécrit `workspace.json` à chaque lancement (1 écriture vers 1,1 s, 2,5 ms) ; `develop` + #361 n'écrit rien. Première note affichée : 0,63 à 0,76 s (`develop`), 0,64 à 0,70 s (#361), soit pas de différence de durée. L'attente de 17 s de novembre ne s'est pas reproduite, même avec l'écriture de `develop`.
 
 Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/zero`, des tubes nommés ou jouent sur les droits Unix (`read250_tests` et quelques autres) sont réservés à Unix. Le renforcement #250 n'a pas encore de test Windows à lui.
 
