@@ -8,6 +8,12 @@
 // MODNAME is how labels and hints spell it. A physical Ctrl on macOS is not Mod (it stays the editor's).
 const OS_MAC = /Mac/.test(navigator.platform);
 const OS_WIN = /Win/.test(navigator.platform);   // the vault picker uses the system folder dialog there (winFolderMode)
+// #439 window corners (Linux only; the state lives up here so the census can read it from the first title on)
+const OS_LINUX = !OS_MAC && !OS_WIN && /Linux|X11|BSD/.test(navigator.platform);
+const WC_MODES = [["round", "Round"], ["square", "Edgy"]];
+let wcSet = "round";                       // the vault's appearance.json opensidianWindowCorners (absent = round)
+let wcSt = { max: false, full: false, tiled: false, comp: false };   // win_rect: maximized / fullscreen / tiled / composited
+let wcSeq = 0, wcT1 = 0, wcT2 = 0;
 const modKey = e => !!(e && (OS_MAC ? e.metaKey : e.ctrlKey));
 const MODNAME = OS_MAC ? "Cmd" : "Ctrl";
 if (OS_MAC) document.documentElement.classList.add("os-mac");   // style.css: native traffic lights, no own window buttons
@@ -3109,6 +3115,13 @@ let wsWrites = 0;        // successful write_workspace calls THIS PROCESS (censu
 let wsRestored = 0;      // leaves rebuilt from the file on this launch
 let wsDropped = 0;       // R28.17: leaves whose file was gone, dropped instead of failing
 let wsT = null, wsLast = "", wsIds = {}, wsInFlight = null;
+/* R28.7 boot hold: NO layout write until the launch restore has run. enterVault paints the empty
+   boot layout (renderLayout -> updateTitle -> wsTouch) and then awaits css, Props, the tree,
+   bookmarks and list_notes before wsApply. On a loaded machine that gap exceeds WS_MS: the throttle
+   fired and wrote the EMPTY boot layout over the saved workspace.json, and a kill before the
+   restored layout was written back made the next launch boot into an empty New tab (harness m5,
+   m5a -> m5b). Released, with one write armed, right after wsApply in enterVault. */
+let wsHold = true;
 let wsGrp = {};          // W3: link-group key ("L<link>" | "G<group id>") -> the 16-hex `group` value on file
 /* W4 (F6, frozen): what this app does not understand it hands back unchanged.
      wsExtra   top-level keys other than WS_TOP, in file order (Obsidian drops
@@ -3313,7 +3326,7 @@ function wsDoc() {
    one stringify and no IPC. */
 const WS_MS = 400;
 function wsTouch() {
-  if (!state || !vaultPath || wsT) return;
+  if (!state || !vaultPath || wsT || wsHold) return;
   wsT = setTimeout(() => wsFlush(), WS_MS);
 }
 /* W6 — OFF THE note_open PATH. The throttle timer can fall due in the middle of
@@ -5565,16 +5578,25 @@ function mswpWatch(g) {   // after setMode's synchronous work: force the layout,
     const steps = ["ev", "flush", "apply", "render", "html", "blines", "wire", "lp", "ss", "layout", "paint", "settle"]
       .map(k => R(s[k] || 0)).join("~");
     const top = ssAnchor(g);
-    mswp.seq++;
-    mswp.tok = " [msi:" + mswp.seq + ":" + c.dir + ":" + c.kind + ":" + R(end - c.t0) + ":" + steps + ":" +
-               (top == null ? "-" : Math.round(top * 100) / 100) + ":" + R(maxgap) + "]" +
-               (c.dir[0] === "e" && mswp.ssa && mswp.ssa !== "-" ? " [ssa:" + mswp.ssa + "]" : "");
-    if (t && t.mode === "reading") {   // fingerprint, outside the measured window
-      const h = g.preview.innerHTML; let x = 0x811c9dc5;
-      for (let i = 0; i < h.length; i++) { x ^= h.charCodeAt(i); x = Math.imul(x, 0x01000193); }
-      mswp.pvh = " [pvh:" + (x >>> 0).toString(16) + "/" + g.preview.children.length + "]";
-    } else mswp.pvh = "";
-    updateTitle();
+    const ssa = mswp.ssa;
+    const pub = () => {
+      mswp.seq++;
+      mswp.tok = " [msi:" + mswp.seq + ":" + c.dir + ":" + c.kind + ":" + R(end - c.t0) + ":" + steps + ":" +
+                 (top == null ? "-" : Math.round(top * 100) / 100) + ":" + R(maxgap) + "]" +
+                 (c.dir[0] === "e" && ssa && ssa !== "-" ? " [ssa:" + ssa + "]" : "");
+      if (t && t.mode === "reading") {   // fingerprint, outside the measured window
+        const h = g.preview.innerHTML; let x = 0x811c9dc5;
+        for (let i = 0; i < h.length; i++) { x ^= h.charCodeAt(i); x = Math.imul(x, 0x01000193); }
+        mswp.pvh = " [pvh:" + (x >>> 0).toString(16) + "/" + g.preview.children.length + "]";
+      } else mswp.pvh = "";
+      updateTitle();
+    };
+    // 098 note embeds fill after the reading DOM is in (EdSync.embedPaint: read_note + render_view per
+    // embed), so the fingerprint waits for them: published with [msi:] together, so a reader that saw
+    // the new [msi:] reads the [pvh:] of the complete output. The measured numbers above are unchanged.
+    // Cap 20 s: at load avg 26 the 3 s default ran out on MS-30k (f3 on 0f010fd) and hashed a partial share.
+    if (t && t.mode === "reading" && typeof EdSync !== "undefined" && EdSync._ePend) EdSync.embedIdle(20000).then(pub);
+    else pub();
   };
   const frame = ts => {
     frames++;
@@ -6756,12 +6778,19 @@ async function loadActive(g) {
   if (t && n && v.loaded && t.stale && v.name === n && Ed.cm(g)) {
     try { const d = await inv("read_note", { name: n }); if (d === Ed.text(g)) { t.stale = false; t.base = d; } } catch (e) { /* re-read below */ }
   }
+  let rerender = !!(t && t.rerender);   // a render setting flipped while this reading view sat retained (slbCtl / propsdoc)
+  if (t) delete t.rerender;
   if (!t || !v.loaded || t.stale || v.name !== n) {   // v.name: navigate() renames the tab in place
+    rerender = false;                // the re-read below renders it anyway
+    // T2 099 mswdom: a loaded view taking ANOTHER note (in-place open: link, switcher Enter since #431, graph)
+    // starts at the top like stock; CM6 setState keeps the scroller's px, so the new note opened scrolled
+    const other = !!(v.loaded && v.name && n && v.name !== n);
     Ed.setText(g, n ? await inv("read_note", { name: n }) : "", true);   // R17: load the MODEL (fresh parse, one LP build)
     if (n && FR) FR.opened(n);    // goal fh098 / stock A6: opening a note in an editor takes its baseline snapshot
     v.name = n;
     if (t) { t.base = g.editor.value; t.stale = false; v.loaded = true; }  // R11: disk base
-    if (m === "reading") await preview(g);
+    if (m === "reading") { if (other) g.preview.scrollTop = 0; await preview(g); if (other) g.preview.scrollTop = 0; }
+    else if (other && !isLp(m)) g.editor.scrollTop = 0;
     else if (isLp(m)) {
       await lpRender(g, -1, 0, true);
       // plug-top5: a freshly opened note has its caret at the top, focused when it is the focused pane
@@ -6770,8 +6799,10 @@ async function loadActive(g) {
       // goal mt-fix: focus only if nothing else took the keyboard while the note loaded — a big note's render can end
       // after the user opened the quick switcher (or any prompt); stealing focus then sent the typed query into the note
       if (n && Ed.cm(g)) Ed.home(g, 0, 0, g === fg() && !typingElsewhere(g));   // goal mt-fix: the caret only — no raw row opens on open ([mode:lp])
+      if (other && Ed.cm(g)) Ed.scrollToTop(Ed.cm(g), 0);   // in-place open: the top of the new note (above)
     }
   } else if (isLp(m) && v.snap && Ed.cm(g)) Ed.land(Ed.cm(g), v.snap);   // #125/#137: the retained edit position, as a CM6 effect
+  if (rerender && n && m === "reading") await preview(g);   // same text, new render options: no re-read, undo history kept
   if (n && FR && FR.activated) FR.activated(n);   // goal fh098 FR-TRIG-16: a retained tab brought to the front is an open (no-op right after the re-read above)
   if (!t && emptyLeaf(g)) showEmptyLeaf(g);   // #242: no tab = stock's empty "New tab" leaf, not a blank editor
   renderTabs(g);
@@ -11176,8 +11207,9 @@ function fontApply() {
 }
 async function fontLoad() {          // vault entry / switch (REQ-11)
   fontVal = { interface: "", text: "", monospace: "" };
-  let acc = "";
-  try { const f = await inv("get_fonts"); for (const [k] of FONT_KINDS) fontVal[k] = String(f[k] || ""); acc = f.accent; } catch { }
+  let wc = "round", acc = "";
+  try { const f = await inv("get_fonts"); for (const [k] of FONT_KINDS) fontVal[k] = String(f[k] || ""); wc = f.corners; acc = f.accent; } catch { }
+  wcLoad(wc);                        // #439: the same file carries opensidianWindowCorners
   accLoad(acc);                      // #416: accentColor rides the same read (themefs fonts())
   fontApply();
 }
@@ -14035,6 +14067,7 @@ async function enterVault() {
   // into ONE empty "New tab" leaf with no note open — no auto-open of names[0], so no note is active
   // and File recovery has nothing to snapshot at start.
   if (!await wsApply(wdoc, names, true)) renderTabs(g);
+  wsHold = false; wsTouch();         // R28.7 boot hold released: the restored (or fresh) layout is the first write
   // #242: the layout is in — from here a group without tabs is stock's empty "New tab" leaf (an empty
   // vault, or a restored empty leaf), painted with its empty state
   leafBoot = true;
@@ -14215,7 +14248,7 @@ async function onVaultChanged(c) {
   for (const n of openMod) {
     let ext;
     try { ext = await inv("read_note", { name: n }); } catch (e) { continue; }
-    const dg = await EdSync.follow(n, ext, null);
+    const dg = await EdSync.follow(n, ext, null, !EdSync.held());   // R17.8: another process wrote it (a Restore runs with File recovery open)
     for (const h of dg) await EdSync.saveMerged(h, n);
   }
   await refreshTree();
@@ -14833,9 +14866,11 @@ function slbCtl() {
       if (isReading(g)) await preview(g);
       // a RETAINED reading view in an inactive tab is swapped back in without a
       // render (R20), so it must re-render on activation (measured: the phase's
-      // second pass landed on LB01's retained OFF render)
+      // second pass landed on LB01's retained OFF render). t.rerender, not t.stale: editsync (098)
+      // clears t.stale for a view whose text already equals the disk, and a setting changes no bytes
+      // (T2 099 linebreak "REQ-2 background tab": the retained OFF render came back unrendered)
       for (const t of g.tabs)
-        if (!t.kind && t !== g.tabs[g.active] && t.mode === "reading" && t.view && t.view.loaded) t.stale = true;
+        if (!t.kind && t !== g.tabs[g.active] && t.mode === "reading" && t.view && t.view.loaded) t.rerender = true;
     }
     updateTitle();
   };
@@ -14891,9 +14926,91 @@ function propsModeCtl() {
         for (const g of groups()) {
           if (isReading(g)) await preview(g);
           for (const t of g.tabs)
-            if (!t.kind && t !== g.tabs[g.active] && t.mode === "reading" && t.view && t.view.loaded) t.stale = true;
+            if (!t.kind && t !== g.tabs[g.active] && t.mode === "reading" && t.view && t.view.loaded) t.rerender = true;   // render-only (see slbCtl)
         }
         updateTitle();
+      };
+      m.appendChild(it);
+    }
+    const b = d.getBoundingClientRect();
+    placeMenu(m, Math.round(b.left), Math.round(b.bottom + 4));
+  };
+  d.onmousedown = ev => ev.stopPropagation();
+  d.onclick = open;
+  d.onkeydown = ev => { if (ev.key === "Enter" || ev.key === " ") open(ev); };
+  return d;
+}
+/* ---- Appearance ▸ Advanced ▸ Window corners (#439, Opensidian-only, Linux). The vault's
+   .obsidian/appearance.json "opensidianWindowCorners" = round | square (absent = round, the
+   operator's default; written through set_font kind "corners", main.rs). settings.rs carries the
+   row only on Linux: macOS and Windows 11 round their windows natively.
+   The window is created transparent on Linux (main.rs page_window), so the corners are pure CSS
+   and a pick applies AT ONCE, no restart: html.os-wround (style.css) clips body to a 15px rounded
+   rect and paints the theme background inside it. EFFECTIVE round = setting round AND the screen
+   is composited AND the window is not maximized / fullscreen / tiled — GNOME's own rule (GTK
+   draws square, opaque corners without a compositor and while maximized or tiled). The state
+   comes from win_rect (GDK window state + gdk_screen_is_composited, read live), re-asked after a
+   resize settles and on focus. Census [wcr:<setting>,<radius px read off body's COMPUTED
+   clip-path>,<max>,<full>,<tiled>,<comp>] and, while the pane shows it, [swc:<label>,x,y]. */
+const wcLabel = () => (WC_MODES.find(m => m[0] === wcSet) || WC_MODES[0])[1];
+let wcOn = null;                           // the last painted effective round (null = nothing painted yet)
+function wcPaint() {
+  const on = OS_LINUX && wcSet === "round" && wcSt.comp && !wcSt.max && !wcSt.full && !wcSt.tiled;
+  document.documentElement.classList.toggle("os-wcomp", OS_LINUX && wcSt.comp);   // #439: the structure, built once (style.css)
+  document.documentElement.classList.toggle("os-wround", on);                    // the radius only
+  // a LIVE square -> round switch: once the round frame is painted, have main.rs re-create the
+  // window's surface (win_rect reshape) — the old opaque corner pixels survive otherwise (wcbr10)
+  if (on && wcOn === false) requestAnimationFrame(() => requestAnimationFrame(() => inv("win_rect", { reshape: true }).catch(() => {})));
+  wcOn = on;
+  updateTitle();
+}
+async function wcApply() {
+  if (!OS_LINUX) return;
+  const seq = ++wcSeq;
+  let r; try { r = await inv("win_rect"); } catch (_) { return; }
+  if (seq !== wcSeq) return;               // a newer ask is in flight: it paints
+  wcSt = { max: !!r.max, full: !!r.full, tiled: !!r.tiled, comp: !!r.comp };
+  wcPaint();
+}
+function wcSoon() {                        // after a resize settles, and once more when the WM's state has surely landed
+  clearTimeout(wcT1); wcT1 = setTimeout(wcApply, 120);
+  clearTimeout(wcT2); wcT2 = setTimeout(wcApply, 1000);
+}
+if (OS_LINUX) { addEventListener("resize", wcSoon); addEventListener("focus", wcSoon); setTimeout(wcApply, 0); }
+function wcLoad(v) { wcSet = v === "square" ? "square" : "round"; wcApply(); }   // vault entry (fontLoad)
+function wcTok() {
+  const m = (getComputedStyle(document.body).clipPath || "").match(/round\s+([\d.]+)px/);
+  const b = x => x ? 1 : 0;
+  let out = " [wcr:" + wcSet + "," + (m ? Math.round(+m[1]) : 0) + "," + b(wcSt.max) + "," + b(wcSt.full) + "," + b(wcSt.tiled) + "," + b(wcSt.comp) + "]";
+  const d = document.getElementById("swincorner");
+  if (d && d.getClientRects().length) {
+    const r = d.getBoundingClientRect();
+    out += " [swc:" + d.textContent.replace(/[[\],|]/g, "") + "," + Math.round(r.left + r.width / 2) + "," + Math.round(r.top + r.height / 2) + "]";
+  }
+  return out;
+}
+function wcCtl() {
+  const d = document.createElement("div");
+  d.className = "sctl dropdown live";
+  d.id = "swincorner";
+  d.tabIndex = 0;
+  d.setAttribute("role", "button");
+  d.setAttribute("aria-haspopup", "menu");
+  d.textContent = wcLabel();
+  const open = ev => {
+    ev.preventDefault(); ev.stopPropagation();
+    closeMenu();
+    const m = document.createElement("div");
+    m.className = "ctxmenu"; m.dataset.menu = "wincorner";
+    for (const [k, label] of WC_MODES) {
+      const it = document.createElement("div");
+      it.textContent = label;
+      it.onmousedown = e => e.stopPropagation();
+      it.onclick = e => {
+        e.stopPropagation(); closeMenu();
+        wcSet = k; d.textContent = wcLabel();
+        wcPaint();                         // immediate: the corners follow the pick, no restart
+        fontSave = fontSave.then(() => inv("set_font", { kind: "corners", value: k })).catch(err => say("window corners not saved — " + errStr(err), "theme"));
       };
       m.appendChild(it);
     }
@@ -15072,6 +15189,7 @@ function sctl(r) {                            // the control cell for one row, o
   if (r.key === "strictLineBreaks") return slbCtl();      // goal/linebreak REQ-1: Obsidian's Editor toggle
   if (r.key === "propertiesInDocument") return propsModeCtl();   // #119: Obsidian's Editor dropdown, app.json propertiesInDocument
   if (r.key === "language") return langCtl();             // #220: General > Language, live switch (ui/i18n.js)
+  if (r.key === "opensidianWindowCorners") return wcCtl();   // #439: Appearance > Window corners, Round / Edgy, applied live
   if (FONT_BY_KEY[r.key]) {                               // fontset REQ-1/2: chevron + live row value
     const d = document.createElement("div"); d.className = "sctl nav live";
     const v = fontRowValue(FONT_BY_KEY[r.key][0]);
@@ -15490,16 +15608,16 @@ async function wfBegin(dir, ev, el) {
      gate rigs depend on. When the path IS "wm"/"wayland", the compositor owns the
      position and our arithmetic is a 0 px no-op, so hand the press over and
      return: no anchor, no delta, no win_gesture, nothing for its drag to fight.
-     Resizes are NOT handed over — the eight grips are a different protocol edge
-     and are out of this goal's scope.
+     Resizes take the SAME path (winedge): the eight grips hand their edge over too,
+     or every grip that moves the top or left edge is dead where we cannot position.
      KNOWN, MEASURED COST of the handover (docs/recon-hdrdrag/B-ALT.log): the WM
      grabs the pointer for its move loop, so the webview never sees that press's
      release and the NEXT press can be swallowed. That is why the handover is
      spent only where the alternative moves the window 0 px every time. */
-  if (dir === "move" && wfProto !== "none") {
+  if (wfProto !== "none") {
     wfLog("h" + wfProto + "#" + ++wfSeq);
     wfLast = "handover:" + wfProto;
-    inv("win_drag_start").then(p => { wfProto = p; wfLast = "handover:" + p; wfTitleSafe(); }).catch(noteErr);
+    inv("win_drag_start", { dir }).then(p => { wfProto = p; wfLast = "handover:" + p; wfTitleSafe(); }).catch(noteErr);
     return updateTitle();
   }
   const seq = ++wfSeq;
@@ -15551,7 +15669,7 @@ function wfEnd() {
      is re-read HERE, after the drag, never in the press path (which must keep
      the timing the WM-less rigs are green with). On every session this repo
      gates, the answer is the same "none" it booted with. */
-  if (a && a.dir === "move" && wfProto === "none")
+  if (a && wfProto === "none")
     inv("win_move_proto").then(p => { if (p !== wfProto) { wfProto = p; wfLog("p" + p); } wfTitleSafe(); }).catch(noteErr);
 }
 /* R33.6b: THE PATH PROBES ARE ASYNC, AND THE FIRST ONE RESOLVES DURING BOOT.
@@ -15579,6 +15697,9 @@ function wfArm() {
   $("wf-min").onclick = () => inv("win_minimize").catch(noteErr);
   $("wf-close").onclick = () => inv("win_close").catch(noteErr);
   $("wf-max").onclick = wfToggleMax;
+  // winedge: the grips live OUTSIDE body. Round corners clip body (style.css #439) and
+  // clip-path clips hit-testing too, so a press in a rounded corner reached no grip at all.
+  document.documentElement.append($("wrz"));
   for (const g of document.querySelectorAll("#wrz i"))
     g.addEventListener("pointerdown", ev => wfBegin(g.dataset.d, ev, g));
   // capture phase: the press must be claimed before a tab bar handler sees it,
