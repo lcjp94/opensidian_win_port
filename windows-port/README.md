@@ -16,6 +16,9 @@ Base : `develop` de l'amont (`jpzk/opensidian`), où le portage Windows est fusi
 - 2026-12-01 : #34 vise `develop`. jpzk annonce qu'il testera lui-même la branche sous Windows 11 ; la 0.9.7 sort, la version Windows suit.
 - 2026-12-02 : `develop` (19 commits de plus) fusionné à nouveau dans `platform-windows` (`5726360a`), un seul conflit (liste `invoke_handler` de `main.rs` : `pick_folder` et `boot_progress` gardés). Windows : 637 + 34 tests ; Linux : 746 tests, CI verte. #34 n'est plus en conflit.
 - 2026-12-04 : **le portage est dans l'amont.** jpzk a fusionné la branche Windows dans `develop` en un seul commit (`da2c0bb`, avec ses correctifs d'audit `wfix-*` ; crédit co-auteurs Morglaf et lai-cheong dans `89df36f`) et fermé #34 comme remplacée. `develop` contient tout `platform-windows` (vérifié : aucun fichier propre à `platform-windows`). La CI Windows de l'amont est verte (#443). 0.9.7 est sortie le 2026-12-02 sans Windows.
+- 2026-12-06 : [#446](https://github.com/jpzk/opensidian/pull/446) (coffre sur exFAT/FAT32 : erreur 87 de `reparse_of`, régression de `da2c0bb`) approuvée et fusionnée par jpzk.
+- 2026-12-07 : **0.9.8, première version avec Windows** (installateur `opensidian-0.9.8-windows-x86_64-unsigned-setup.exe`, section Windows dans le README de l'amont) ; elle contient #446. jpzk demande sur #446 si `develop` fonctionne chez nous.
+- 2026-12-08 : `develop` (`5f2d5b0`, même code d'app que 0.9.8) compilé et testé ici : 776 + 45 tests verts, dont le test exFAT réel sur D: ; l'app ouvre le coffre de D: (liste, notes, graphe), aucune erreur dans la trace OTEL.
 
 Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/zero`, des tubes nommés ou jouent sur les droits Unix (`read250_tests` et quelques autres) sont réservés à Unix. Le renforcement #250 n'a pas encore de test Windows à lui.
 
@@ -29,7 +32,6 @@ Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/ze
 | [jpzk/opensidian#360](https://github.com/jpzk/opensidian/pull/360) | canevas : glisser sur le fond déplace la vue, Maj+glisser sélectionne | ouverte |
 | [jpzk/opensidian#361](https://github.com/jpzk/opensidian/pull/361) | `workspace.json` n'est plus réécrit à l'ouverture d'un coffre (attente de 17 s mesurée sous Windows) | ouverte |
 | [jpzk/opensidian#371](https://github.com/jpzk/opensidian/pull/371) | plugins : la fenêtre d'Omnisearch (`.prompt` sans `.modal`) a un fond et ne se ferme plus au clic | ouverte |
-| [jpzk/opensidian#446](https://github.com/jpzk/opensidian/pull/446) | Windows : un coffre sur exFAT/FAT32 s'ouvre à nouveau (erreur 87 de `reparse_of`, régression de `da2c0bb`) | ouverte |
 
 Quand une PR est fusionnée chez Morglaf ou l'amont, la retirer de ce tableau. Morglaf/opensidian#1 à #12 sont fusionnées (2026-11-28) ; #13 (icône) est fermée.
 
