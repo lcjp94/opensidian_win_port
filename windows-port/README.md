@@ -48,9 +48,11 @@ Reste ouvert, non traité :
 
 ## Version installée sur le poste
 
-Depuis le 2026-12-04 : branche locale `local/win-dev` (non poussée), worktree `C:\cargo-target\wt\local-dev`, reconstruite sur `windows` (= `develop` de l'amont après 0.9.7, avec le portage `da2c0bb`) + les branches des PR ouvertes, fusionnées telles qu'elles sont sur `fork` : #263, #359, #360, #361, #371, + `contrib/win-exfat` (#446 : sans elle, `develop` ne lit plus un coffre sur exFAT/FAT32, erreur 87 de `FILE_ATTRIBUTE_TAG_INFO` dans `reparse_of` ; vérifiée dans l'app sur le coffre de D: le 2026-12-04). Windows : 775 + 43 tests. Test exFAT réel : `OPENSIDIAN_TEST_EXFAT_DIR=D:\` puis `cargo test --locked --lib reparse_tags`. Installateur : Inno Setup 6.7.3 (par utilisateur), `ISCC /Qp /DAppVersion=0.9.7 /DAppExe=… /O…` comme dans `windows.yml`, installé en `/VERYSILENT` ; l'exe installé est identique au build (sha256). La version précédente (2026-11-28) reste sous `local/win-dev-old` pour revenir en arrière.
+Depuis le 2026-12-08 : branche locale `local/win-dev` (non poussée), worktree `C:\cargo-target\wt\local-dev`, reconstruite sur `windows` (= `develop` de l'amont après **0.9.8**, qui contient le portage et le correctif exFAT #446) + les branches des PR ouvertes, fusionnées telles qu'elles sont sur `fork` : #263, #359, #360, #361 (à jour sur `develop`), #371. Windows : 869 tests, aucun échec, dont le test exFAT réel sur D: (`OPENSIDIAN_TEST_EXFAT_DIR=D:\`, puis `cargo test --locked --lib reparse_tags` pour lui seul). Installateur : Inno Setup 6.7.3 (par utilisateur), `ISCC /Qp /DAppVersion=0.9.8 /DAppExe=… /O…` comme dans `windows.yml`, installé en `/VERYSILENT` ; l'exe installé est identique au build (sha256) ; vérifié dans l'app sur le coffre de D:. La version précédente (2026-12-04) reste sous `local/win-dev-old` pour revenir en arrière.
 
-Pour la refaire : `git switch -C local/win-dev windows`, fusionner les `fork/contrib/*` des PR ouvertes, `cargo test --locked`, `cargo build --release --locked`, puis ISCC et l'installateur (Opensidian fermé).
+Pour la refaire : `git merge upstream/develop` dans `windows`, puis dans `C:\cargo-target\wt\local-dev` : `git switch -C local/win-dev windows`, fusionner les `fork/contrib/*` des PR ouvertes, `cargo test --locked`, `cargo build --release --locked`, puis ISCC (version lue dans `src-tauri/Cargo.toml`) et l'installateur (Opensidian fermé).
+
+Le 2026-12-08, la plupart des worktrees de `C:\cargo-target\wt\` avaient disparu du disque (cause inconnue ; les branches sont intactes). `git worktree prune` a retiré leurs entrées, mais OneDrive bloque la suppression des dossiers vides sous `.git/worktrees/` (messages « Permission denied », sans effet).
 
 ## Limites connues (à documenter dans la PR finale)
 
