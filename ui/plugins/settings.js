@@ -20,9 +20,18 @@
      [cpp:<R|T>,<installed>,<enabled>]   on the community pane
      [cpr:<x>,<y>,<1 restricted|0>]      the restricted toggle's centre
      [cpbb:<x>,<y>]                      the Browse button; [cpb...] browser.js tok() while browsing
+     [cpa:<grants>,<outdated>,<seq>]    #74 Allowed programs list answered; [cpar:<x>,<y>] its first Revoke
      [cpt=<id>:<x>,<y>,<on>,<loaded>,<gear x|0>]   one per installed plugin
-     [cpn=<pane id>:<x>,<y>]             every community nav entry's centre
-     [ptab:<id>,<setting-items>,<elements>]  a plugin tab is on screen (display() ran) */
+     [cpn=<pane id>:<x>,<y>]             every plugin-related nav entry's centre (core, community,
+                                         core-canvas, core-daily-notes, core-file-recovery, plg:<id>)
+     [ptab:<id>,<setting-items>,<elements>]  a plugin tab is on screen (display() ran)
+   #425 "plugin section split" (gate plgnav, stock 1.13.7 recon goal/plcfg): core and community plugin
+   settings are kept apart like stock — Options > "Core plugins" (pane "core": one switch row per core
+   plugin this app implements, a-z, a search field over name + description, an Options gear on an enabled
+   row that has a pane) and a "Core plugins" GROUP (the enabled core plugins with a pane, a-z, live on
+   toggle) between Options and the Community plugins group. The Community plugins pane carries no core row.
+   Census on pane "core": [cpc=<id>:x,y,<on>,<loaded>] [cpcg=<id>:x,y] [cpcs:x,y] [cpcl:<id>|...] (the
+   VISIBLE rows in painted order); [snava:<pane>] (main.js) the nav entry marked active. */
 "use strict";
 (function () {
   /* gh-icons #20: monochrome inline svg icons (drawn for this app, currentColor) in place of
@@ -32,6 +41,28 @@
     gear: I('<circle cx="8" cy="8" r="2"/><circle cx="8" cy="8" r="4.4"/><path d="M8 1.6v2M8 12.4v2M1.6 8h2M12.4 8h2M3.5 3.5l1.4 1.4M11.1 11.1l1.4 1.4M3.5 12.5l1.4-1.4M11.1 4.9l1.4-1.4"/>'),
     check: I('<path d="M3.5 8.5l3 3 6-7"/>'),
   };
+  /* issue #115: the same gear drawn with createElementNS (no HTML sink: opengrep html-sink-nonliteral) */
+  const SVGNS = "http://www.w3.org/2000/svg";
+  function gearSvg() {
+    const mk = (t, at) => { const e = document.createElementNS(SVGNS, t); for (const k in at) e.setAttribute(k, at[k]); return e; };
+    const s = mk("svg", { class: "gi", viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round" });
+    s.appendChild(mk("circle", { cx: "8", cy: "8", r: "2" }));
+    s.appendChild(mk("circle", { cx: "8", cy: "8", r: "4.4" }));
+    s.appendChild(mk("path", { d: "M8 1.6v2M8 12.4v2M1.6 8h2M12.4 8h2M3.5 3.5l1.4 1.4M11.1 11.1l1.4 1.4M3.5 12.5l1.4-1.4M11.1 4.9l1.4-1.4" }));
+    return s;
+  }
+  /* #425: the pure rules of the core plugin split (stock 1.13.7, gate plgnav), here so tests/coresplit.rs runs
+     the REAL functions in JavaScriptCore. A core plugin is { id, name, desc, on, pane } (pane = its options
+     pane id or null). order: the Core plugins pane rows, a-z by name. group: the Core plugins nav group =
+     the enabled ones that have a pane, a-z. hit: the pane's search, name OR description, case-insensitive,
+     blank = every row. */
+  const coreByName = (a, b) => String(a.name).localeCompare(String(b.name));
+  const CORE_SPLIT = Object.freeze({
+    order: list => list.slice().sort(coreByName),
+    group: list => list.filter(c => c.on && c.pane).sort(coreByName),
+    hit: (q, name, desc) => { const s = String(q || "").trim().toLowerCase(); return !s || (String(name) + "\n" + String(desc)).toLowerCase().includes(s); },
+  });
+  Object.defineProperty(window, "__osCoreSplit", { value: CORE_SPLIT, writable: false, configurable: false });
   const host = window.__osPluginHost;
   if (!host || !host.app) return;
   const setting = host.app.setting;
@@ -88,7 +119,7 @@
   function nav(n) {
     for (const d of [...n.querySelectorAll("[data-cp]")]) d.remove();
     const entry = (pane, text, icon) => {
-      const d = el("div", "snavi", text);
+      const d = el("div", "snavi vertical-tab-nav-item", text);   /* #328: stock nav item class */
       /* top5-func: a plugin tab that set SettingTab.icon shows it before its name (data-icon = the name) */
       if (icon != null && icon !== "" && host.api && typeof host.api.setIcon === "function") {
         const i = el("span", "snavi-icon"); host.api.setIcon(i, String(icon)); d.insertBefore(i, d.firstChild);
@@ -96,12 +127,20 @@
       d.dataset.pane = pane; d.dataset.cp = "1"; d.tabIndex = 0;
       d.onclick = () => showSettingsPage(pane);
       d.onkeydown = ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); showSettingsPage(pane); } };
-      if (typeof sPane !== "undefined" && sPane === pane) d.classList.add("sel");
+      if (typeof sPane !== "undefined" && sPane === pane) d.classList.add("sel", "is-active");
       n.appendChild(d);
     };
-    // af-fix 2b (operator rule 2026-10-01, noplugins NP_WANT): no Core plugins entry, no CORE PLUGINS group,
-    // no Canvas entry — the Canvas settings pane opens from the board's own settings control (canvas-nav.js)
+    // #425 (stock 1.13.7): Options ends "... Keychain, Core plugins, Community plugins"; ours' Security stays last
+    entry("core", "Core plugins");
     entry("community", "Community plugins");
+    entry("security", "Security");   // #144: Options > Security (ui/security.js), a recorded addition: stock has none
+    // #425: the CORE PLUGINS group = the enabled core plugins that have an options pane, a-z (none -> no heading)
+    const cg = CORE_SPLIT.group(coreInfo());
+    if (cg.length) {
+      const hc = el("div", "snavh", "Core plugins"); hc.dataset.cp = "1";
+      n.appendChild(hc);
+      for (const c of cg) entry(c.pane, c.name);
+    }
     const tabs = setting.pluginTabs.filter(t => t && t.id);
     if (!tabs.length) return;
     const h = el("div", "snavh", "Community plugins"); h.dataset.cp = "1";
@@ -133,7 +172,7 @@
   let inBuiltin = false;      // main.js is building one of its own panes for a built-in tab
   const builtinOf = pane => setting.settingTabs.find(t => t._pane === pane) || null;
   const paneOf = t => t._pane !== undefined ? t._pane : "plg:" + t.id;
-  function selNav(id) { for (const d of document.getElementById("snav").querySelectorAll(".snavi")) d.classList.toggle("sel", d.dataset.pane === id); }
+  function selNav(id) { for (const d of document.getElementById("snav").querySelectorAll(".snavi")) { const on = d.dataset.pane === id; d.classList.toggle("sel", on); d.classList.toggle("is-active", on); } }   /* #328 */
   function clearPage(id, cls) {
     stopBrowsing();
     fontPage = null; sPane = id; selNav(id);
@@ -144,7 +183,17 @@
   /* showSettingsPage(id) asks here first: true = handled */
   function show(id) {
     if (inBuiltin) return false;
-    if (id === "core-canvas" && canvasPlugin()) return showCorePane(id);   // goal cvf-board; af-fix 2b: no nav entry, opened by the board gear
+    if (id === "security" && window.__osSecurity) {   // #144: the Security pane (ui/security.js); not an app.setting tab (stock has none)
+      closeSpMenu(); leaveTab();
+      const pg = clearPage("security", "rows");
+      __osSecurity.build(pg);
+      updateTitle();
+      return true;
+    }
+    if (id === "core") return showCorePane(id);   // #425: Options > Core plugins
+    if (id === "core-canvas" && canvasPlugin()) return showCorePane(id);   // goal cvf-board; #425: a Core plugins group entry while on, the row gear, the board gear
+    if (id === "core-daily-notes" && dailyPlugin()) return showCorePane(id);   // issue #115; #425: group entry while on + the row gear
+    if (id === "core-file-recovery" && frPlugin()) return showCorePane(id);   // goal fh098; #425: group entry while on + the row gear
     closeSpMenu();
     let t;
     if (id === "community") t = builtinOf("community");
@@ -223,37 +272,144 @@
         g.onclick = ev => { ev.stopPropagation(); showSettingsPage("plg:" + id); };
         ctls.push(g);
       }
+      /* #251: an enabled plugin whose files are new in this vault or changed on disk since the user
+         allowed them does not run; "Review and allow" opens the native question (Rust shows what is on disk) */
+      const pin = (s.pins || {})[id] || "new";
+      const held = !restricted && on && !loaded && pin !== "ok" && pin !== "unreadable";
+      if (held) {
+        const a = el("button", "cpb-btn cpb-cta", "Review and allow");
+        a.type = "button"; a.dataset.pinallow = id;
+        a.onclick = ev => { ev.stopPropagation(); act(async () => { await host.allow([id]); if ((host.state().pins || {})[id] === "ok") await host.enable(id); }); };
+        ctls.push(a);
+      }
       const t = toggle(on, () => act(() => host.setEnabled(id, !on)));
       t.dataset.plugin = id;
       ctls.push(t);
+      const pinNote = !held ? "" : pin === "changed"
+        ? "Changed on disk since you allowed it (" + ((s.pinChanged || {})[id] || []).join(", ") + "). Not running: review and allow it."
+        : pin === "damaged" ? "Not running: the record of allowed plugins is damaged" + (s.pinError ? " (" + s.pinError + ")" : "") + ". Review and allow it again."
+        : "New in this vault, not allowed yet. Not running: review and allow it.";
       const desc = [
         "Version " + (m.version || "?") + (m.author ? " · By " + m.author : ""),
         m.description || "",
-        st && st.state === "failed" ? "Failed to load: " + String(st.error || "") : (restricted && on ? "Enabled, not running: restricted mode is on." : ""),
+        pinNote || (st && st.state === "failed" ? "Failed to load: " + String(st.error || "") : (restricted && on ? "Enabled, not running: restricted mode is on." : "")),
       ];
       const r = row(c2, String(m.name || id), desc, ctls, restricted);
       r.dataset.plugin = id;
     }
-    /* goal canvas-core: the "Core plugins" section (the Core plugins nav entry stays removed,
-       goal/noplugins): one row per core plugin this app implements — today Canvas. Its toggle is
-       the plugin's enable()/disable(): the canvas view type + .canvas extension come and go with it,
-       and the choice persists app-wide. Not gated by restricted mode: it is app code, not a plugin. */
-    const core = coreList();
-    if (core.length) {
-      pg.appendChild(el("div", "ssec", "Core plugins"));
-      const c3 = el("div", "scard"); pg.appendChild(c3);
-      for (const [cid, p, name, desc] of core) {
-        const on = !!p.enabled;
-        const t = toggle(on, () => act(() => (cid === "canvas" ? setCanvasOn(!on) : on ? p.disable() : p.enable())));
-        t.dataset.core = cid;
-        const r = row(c3, name, desc, [t]);
-        r.dataset.core = cid;
-      }
-    }
-    sRowsShown = 1 + (browser ? 1 : 0) + ids.length + core.length;
-    sEnabledShown = (restricted ? 0 : ids.length) + 1 + (browser ? 1 : 0) + core.length;
+    // #425: the core plugin switches left this pane for Options > Core plugins (buildCore; stock O9)
+    buildAllowed(pg);
+    sRowsShown = 1 + (browser ? 1 : 0) + ids.length;
+    sEnabledShown = (restricted ? 0 : ids.length) + 1 + (browser ? 1 : 0);
   }
-  const CORE_DESC = { canvas: ["Canvas", "Open and edit .canvas files (JSON Canvas): text, note, link and group cards on a board."] };
+  /* #425: pane "core" (Options > Core plugins), stock 1.13.7's list: a search field, then one switch row per
+     core plugin this app implements, a-z by name (stock's unimplemented core plugins get no switch: a switch
+     for a feature that does nothing is not offered). Each switch is the plugin's enable()/disable() + the
+     vault's core-plugins.json (merged by settings.rs). An enabled row whose plugin has an options pane carries
+     an Options gear that opens it (Canvas too, like stock); a disabled row has none. Not gated by restricted
+     mode: core plugins are app code. The search keeps the rows whose name OR description contains the text,
+     case-insensitively, as you type (no empty-state text, like stock); it survives a switch's rebuild. */
+  let coreQ = "";
+  function coreFilter() {
+    let n = 0;
+    for (const r of document.querySelectorAll("#spage .srow[data-core]")) {
+      const hit = CORE_SPLIT.hit(coreQ, r.dataset.cname || "", r.dataset.cdesc || "");
+      r.hidden = !hit; r.style.display = hit ? "" : "none"; if (hit) n++;   // .srow paints display:flex over [hidden]
+    }
+    sRowsShown = n; sEnabledShown = n;
+  }
+  function buildCore(pg) {
+    const sb = el("input", "sctl text live cpc-search");
+    sb.id = "cpcsearch"; sb.type = "search"; sb.spellcheck = false; sb.autocomplete = "off";
+    sb.placeholder = "Search plugins..."; sb.setAttribute("aria-label", "Search plugins"); sb.value = coreQ;
+    sb.onmousedown = ev => ev.stopPropagation();
+    sb.onkeydown = ev => { if (ev.key === "Escape") { sb.blur(); return; } ev.stopPropagation(); };   // Escape still closes Settings
+    sb.oninput = () => { coreQ = sb.value; coreFilter(); if (typeof updateTitle === "function") updateTitle(); };
+    sb.style.cssText = "width:100%;box-sizing:border-box;color:var(--text-chrome);background:var(--bg-surface)";
+    const sw = el("div", "cpc-searchrow"); sw.style.cssText = "margin:0 0 10px"; sw.appendChild(sb); pg.appendChild(sw);
+    const c3 = el("div", "scard"); pg.appendChild(c3);
+    const core = CORE_SPLIT.order(coreInfo());
+    for (const c of core) {
+      const cid = c.id, p = c.p, name = c.name, desc = c.desc, on = c.on;
+      const t = toggle(on, () => act(() => (cid === "canvas" ? setCanvasOn(!on) : cid === "audio-recorder" ? setCoreOn(cid, !on) : on ? p.disable() : p.enable())));
+      t.dataset.core = cid;
+      const ctls = [t];
+      const pid = on ? c.pane : null;   // stock: the gear only while the core plugin is on, and only if it has options
+      if (pid) {
+        const g = el("div", "sctl cpgear"); g.appendChild(gearSvg()); g.title = "Options"; g.tabIndex = 0;
+        g.setAttribute("role", "button"); g.setAttribute("aria-label", "Options"); g.dataset.coregear = cid;
+        const og = cid === "daily-notes" ? openDailySettings : cid === "file-recovery" ? openFrSettings : () => showSettingsPage(pid);   // the first two remember the pane to come back to
+        g.onclick = ev => { ev.stopPropagation(); og(); };
+        g.onkeydown = ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); og(); } };
+        ctls.unshift(g);
+      }
+      const r = row(c3, name, desc, ctls);
+      r.dataset.core = cid; r.dataset.cname = name; r.dataset.cdesc = desc;
+    }
+    coreFilter();
+  }
+  /* #74 "Allowed programs": every "Always allow this program" grant (all vaults), listed from
+     the backend's spawn_allow_list — vault, plugin + version, program, date, and "outdated" when
+     the plugin's main.js / manifest.json or the program file no longer match (an outdated grant
+     is never used; the next spawn asks again). Revoke = spawn_allow_revoke. There is NO add:
+     a grant is made only by the native spawn dialog's Always button, never from this page.
+     The backend's ALWAYS_NOTE (arguments are not checked again) is shown above the list.
+     Its rows are not settings rows: sRowsShown / sEnabledShown stay what they were.
+     Census: [cpa:<grants>,<outdated>,<seq>] on the community pane once the list answered, and
+     [cpar:<x>,<y>] = the centre of the first Revoke button (the harness clicks it). */
+  let saList = null, saSeq = 0, saBusy = false;
+  function buildAllowed(pg) {
+    if (typeof inv !== "function") return;
+    const sec = el("div", "ssec", "Allowed programs"); sec.id = "cpallowh";
+    const note = el("div", "sdesc cpa-note"); note.id = "cpallownote";
+    const card = el("div", "scard"); card.id = "cpallow";
+    pg.append(sec, note, card);
+    const paint = r => {
+      if (!card.isConnected) return;
+      note.textContent = String(r && r.note || "");
+      card.innerHTML = "";
+      const gs = Array.isArray(r && r.grants) ? r.grants : [];
+      if (!gs.length) row(card, "No programs are always allowed", "Answer “Always allow this program” in a plugin's run dialog to add one here.", [], true);
+      for (const g of gs) {
+        const dt = new Date(Number(g.added) * 1000); // a hand-edited u64 past the JS date range = Invalid Date, not a throw
+        const day = g.added && !isNaN(dt.getTime()) ? dt.toISOString().slice(0, 10) : "?";
+        const st = g.status === "outdated" ? "Outdated: the plugin or the program changed, this grant is not used" : g.status === "unknown" ? "Cannot be checked from this window" : "";
+        const b = el("button", "cpb-btn cpa-revoke", "Revoke"); b.type = "button";
+        b.onclick = ev => { ev.stopPropagation(); revokeAllowed(g); };
+        const r2 = row(card, String(g.program || "?"), [
+          "Plugin " + String(g.plugin || "?") + (g.pluginVersion ? " (version " + g.pluginVersion + ")" : "") + " · Vault " + String(g.vault || "?"),
+          "Allowed " + day, st], [b]);
+        r2.dataset.grant = String(g.plugin) + "|" + String(g.program);
+        r2.dataset.status = String(g.status || "");
+      }
+      saList = gs; saSeq++; updateTitle();
+    };
+    inv("spawn_allow_list").then(paint, e => { note.textContent = "Allowed programs: " + String(e && e.message || e); });
+  }
+  async function revokeAllowed(g) {
+    if (saBusy) return; saBusy = true;
+    try { await inv("spawn_allow_revoke", { vault: g.vault, plugin: g.plugin, program: g.program }); }
+    catch (e) { console.error("[plugin] revoke:", e); }
+    saBusy = false;
+    if (settingsOpen && sPane === "community") rebuild();
+  }
+  // #116: stock lists the core plugins a-z (Audio recorder above Canvas); its description is stock's
+  const CORE_DESC = {
+    "audio-recorder": ["Audio recorder", "Record audio notes and save them as attachments."],
+    canvas: ["Canvas", "Open and edit .canvas files (JSON Canvas): text, note, link and group cards on a board."],
+    "daily-notes": ["Daily notes", "Open or create today's note from a folder, a date format and a template."],   // issue #115: right after Canvas
+    "file-recovery": ["File recovery", "Snapshots are only saved for Markdown files."],   // goal fh098: stock A1 description, a-z after Daily notes
+  };
+  /* #425: the options pane of a core plugin, or null: Canvas always has one, Daily notes / File recovery once
+     their config reader is up (p.cfg); Audio recorder has none (like stock). corePane(id) = its pane id */
+  const CORE_PANE = { canvas: "core-canvas", "daily-notes": "core-daily-notes", "file-recovery": "core-file-recovery" };
+  function corePane(cid, p) {
+    const pid = CORE_PANE[cid] || null;
+    if (!pid || p === undefined) return pid;
+    return cid === "canvas" || (p && p.cfg) ? pid : null;
+  }
+  // #425: coreList() as CORE_SPLIT items ({ id, p, name, desc, on, pane })
+  const coreInfo = () => coreList().map(([id, p, name, desc]) => ({ id, p, name, desc, on: !!p.enabled, pane: corePane(id, p) }));
   function coreList() {
     const ip = host.app.internalPlugins, ps = ip && ip.plugins || {};
     return Object.keys(CORE_DESC).filter(id => ps[id] && typeof ps[id].enable === "function")
@@ -264,9 +420,13 @@
     try { await f(); } catch (e) { console.error("[plugin] settings:", e); }
     busy = false;
     if (settingsOpen && sPane === "community") rebuild();
+    else if (settingsOpen && sPane === "core") showCorePane(sPane);   // #425: Options > Core plugins
     else if (settingsOpen && sPane === "core-canvas") showCorePane(sPane);   // goal cvf-board
+    else if (settingsOpen && sPane === "core-daily-notes") showCorePane(sPane);   // issue #115
+    else if (settingsOpen && sPane === "core-file-recovery") showCorePane(sPane);   // goal fh098
     if (typeof refreshTree === "function") refreshTree().catch(() => {});   // canvas on/off: .canvas rows follow
     const n = document.getElementById("snav"); if (n && n.dataset.built === "1") nav(n);
+    if (settingsOpen && typeof updateTitle === "function") updateTitle();   // #425: the census repaints the nav just rebuilt (Core plugins group)
   }
   /* ---- goal cvf-board: the Canvas core plugin's vault config + its settings pane ----
      <vault>/.obsidian/canvas.json (the Canvas page below, the board's snap toggles) and
@@ -324,11 +484,23 @@
     try { const v = await vinv("core-plugins", { canvas: !!on }); if (v && typeof v === "object") cvc.core = v; }
     catch (e) { say_("Core plugins: " + String(e && e.message || e)); }
   }
+  /* #116: any other core plugin's switch (Audio recorder): its enable()/disable() and the same
+     core-plugins.json write ({"<id>": bool}, foreign keys merged by settings.rs) */
+  let coreGen = 0;   // #139: a core switch flipped while the boot read is in flight wins over that (stale) read
+  async function setCoreOn(id, on) {
+    coreGen++;
+    const ip = host.app.internalPlugins, p = ip && ip.plugins && ip.plugins[id]; if (!p) return;
+    await (on ? p.enable() : p.disable());
+    cvc.core[id] = !!on;
+    try { const v = await vinv("core-plugins", { [id]: !!on }); if (v && typeof v === "object") cvc.core = v; }
+    catch (e) { say_("Core plugins: " + String(e && e.message || e)); }
+  }
   /* boot: once main.js knows the vault (vaultPath, a bare global), read both files; a core-plugins.json
      that names canvas decides on/off for THIS vault (stock: per vault), else the app-wide choice stays */
   (function waitVault() {
     const vp = typeof vaultPath !== "undefined" ? vaultPath : null;
     if (!vp) { setTimeout(waitVault, 150); return; }
+    const g0 = coreGen;
     Promise.all([vinv("canvas").catch(() => ({})), vinv("core-plugins").catch(() => ({}))]).then(async ([cv, core]) => {
       cvc.canvas = cv && typeof cv === "object" ? cv : {};
       cvc.core = core && typeof core === "object" ? core : {};
@@ -338,6 +510,15 @@
       if (p && typeof cvc.core.canvas === "boolean" && !!p.enabled !== cvc.core.canvas) {
         try { await (cvc.core.canvas ? p.enable() : p.disable()); } catch (e) { console.error("[canvas] core-plugins.json:", e); }
         if (typeof refreshTree === "function") refreshTree().catch(() => {});
+      }
+      // #116: a core-plugins.json "audio-recorder" bool decides the Audio recorder for THIS vault too
+      const ar = host.app.internalPlugins && host.app.internalPlugins.plugins && host.app.internalPlugins.plugins["audio-recorder"];
+      // #139 (operator 2026-11-16): no key => ON for this vault (stock default); an explicit false is respected
+      const arOn = typeof cvc.core["audio-recorder"] === "boolean" ? cvc.core["audio-recorder"] : true;
+      if (ar && coreGen === g0 && !!ar.enabled !== arOn) {
+        // codeant #145: applyVault(false) may wait for a recording to stop; a switch flipped meanwhile wins (live() re-checks coreGen)
+        try { await (typeof ar.applyVault === "function" ? ar.applyVault(arOn, () => coreGen === g0) : arOn ? ar.enable() : ar.disable()); }
+        catch (e) { console.error("[audio-recorder] core-plugins.json:", e); }
       }
       if (typeof updateTitle === "function") updateTitle();
     });
@@ -448,9 +629,126 @@
     leaveTab(); closeSpMenu();
     const pg = clearPage(id, "rows");
     // af-fix 2b: no extra heading — the page keeps develop's layout so its last row (zoom threshold) stays on screen
-    buildCanvasPage(pg);
+    if (id === "core") buildCore(pg); else if (id === "core-daily-notes") buildDailyPage(pg); else if (id === "core-file-recovery") buildFrPage(pg); else buildCanvasPage(pg);
     if (typeof updateTitle === "function") updateTitle();
     return true;
+  }
+  /* ---- issue #115: the Daily notes options pane (core-daily-notes), stock's four rows. Reads / writes
+     <vault>/.obsidian/daily-notes.json through the plugin's cfg (main.js DN: merge, unknown keys kept, written as
+     you type like stock's Setting.onChange). Census while it is open: [dnsp=<ctl>:x,y,<value>] fmt folder tpl
+     autorun, [dnspv:<the live moment preview>] */
+  const dailyPlugin = () => { const ip = host.app.internalPlugins; const p = ip && ip.plugins && ip.plugins["daily-notes"]; return p && p.cfg ? p : null; };
+  let dnPrevPane = null;
+  function openDailySettings() {
+    if (!dailyPlugin()) return false;
+    if (typeof settingsOpen !== "undefined" && settingsOpen) { if (sPane !== "core-daily-notes") dnPrevPane = sPane; showCorePane("core-daily-notes"); return true; }
+    return false;
+  }
+  function dnPreview(f) {
+    const m = window.moment;
+    if (typeof m !== "function") return "";
+    try { return m().format(f || "YYYY-MM-DD"); } catch (_) { return ""; }
+  }
+  function buildDailyPage(pg) {
+    const p = dailyPlugin(); if (!p) return;
+    const cfg = p.cfg, c = el("div", "scard"); pg.appendChild(c);
+    const text = (ctl, key, ph, norm) => {
+      const f = el("input", "sctl text live");
+      f.type = "text"; f.spellcheck = false; f.autocomplete = "off"; f.placeholder = ph;
+      f.value = String(cfg.raw()[key] != null ? cfg.raw()[key] : ""); f.dataset.dnsp = ctl;
+      f.style.cssText = "width:220px;color:var(--text-chrome);background:var(--bg-surface)";
+      f.onmousedown = ev => ev.stopPropagation();
+      f.onkeydown = ev => { if (ev.key === "Escape") { f.blur(); return; } ev.stopPropagation(); if (ev.key === "Enter") f.blur(); };   // Escape still closes Settings
+      f.oninput = () => { cfg.set({ [key]: norm ? norm(f.value) : f.value }); if (key === "format") pv.textContent = dnPreview(f.value); if (typeof updateTitle === "function") updateTitle(); };
+      return f;
+    };
+    const pv = el("b", "dnsp-pv", dnPreview(cfg.get("format")));
+    const fd = el("div", "sdesc");
+    fd.append("For more syntax, refer to the moment.js format reference. Your current syntax looks like this: ", pv);
+    const fr = row(c, "Date format", [], [text("fmt", "format", "YYYY-MM-DD")]);
+    fr.querySelector(".sinfo").appendChild(fd);
+    row(c, "New file location", "New daily notes will be placed here.", [text("folder", "folder", "Example: folder 1/folder 2")]);
+    row(c, "Template file location", "Choose the file to use as a template.", [text("tpl", "template", "Example: folder/note")]);
+    const tg = toggle(cfg.get("autorun") === true, () => { cfg.set({ autorun: !(cfg.get("autorun") === true) }); rebuildDailyPage(); });
+    tg.dataset.dnsp = "autorun";
+    row(c, "Open daily note on startup", "Open your daily note automatically whenever you open this vault.", [tg]);
+    sRowsShown = 4; sEnabledShown = 4;
+    if (typeof window.moment !== "function") {   // restricted mode: moment comes with the plugin's first use; the preview follows
+      const s = document.createElement("script"); s.src = "vendor/moment.min.js";
+      s.onload = () => { if (pv.isConnected) pv.textContent = dnPreview(cfg.get("format")); if (typeof updateTitle === "function") updateTitle(); };
+      document.head.appendChild(s);
+    }
+  }
+  function rebuildDailyPage() {
+    if (typeof settingsOpen === "undefined" || !settingsOpen || sPane !== "core-daily-notes") return;
+    const pg = document.getElementById("spage"); if (!pg) return;
+    const st = pg.scrollTop; pg.innerHTML = ""; buildDailyPage(pg); pg.scrollTop = st;
+    if (typeof updateTitle === "function") updateTitle();
+  }
+  function dailyTok() {
+    let t = "";
+    const esc = v => String(v).replace(/[\]|]/g, "");
+    for (const d of document.querySelectorAll("#spage [data-dnsp]")) {
+      const k = d.dataset.dnsp;
+      t += " [dnsp=" + k + ":" + ctr(d) + "," + esc(k === "autorun" ? (d.classList.contains("on") ? 1 : 0) : d.value) + "]";
+    }
+    const pv = document.querySelector("#spage .dnsp-pv");
+    if (pv) t += " [dnspv:" + esc(pv.textContent) + "]";
+    return t;
+  }
+  /* ---- goal fh098: the File recovery options pane (core-file-recovery), stock's four rows (RECON A2, shot 02):
+     Snapshot interval + History length (text fields, written on commit = Tab/Enter/blur, FR-ENTRY-12, to <vault>/.obsidian/file-recovery.json
+     {"intervalMinutes","keepDays"} through FR.cfg: merge, unknown keys and untouched raw values kept (FR-ENTRY-20);
+     a value that is not a number >= min is not written, a blank field commits 0 (FR.parseField)), Snapshots: View (the recovery modal over Settings, empty
+     "Choose a file..." picker, A3), Clear history: Clear (asks, then purges, A19).
+     Census while open: [frsp=<int|keep|view|clear>:x,y,<value>] */
+  const frPlugin = () => { const ip = host.app.internalPlugins; const p = ip && ip.plugins && ip.plugins["file-recovery"]; return p && p.cfg ? p : null; };
+  let frPrevPane = null;
+  function openFrSettings() {
+    if (!frPlugin()) return false;
+    if (typeof settingsOpen !== "undefined" && settingsOpen) { if (sPane !== "core-file-recovery") frPrevPane = sPane; showCorePane("core-file-recovery"); return true; }
+    return false;
+  }
+  function buildFrPage(pg) {
+    const p = frPlugin(); if (!p) return;
+    const cfg = p.cfg, c = el("div", "scard"); pg.appendChild(c);
+    const num = (ctl, key, max, min) => {
+      const f = el("input", "sctl text live");
+      f.type = "text"; f.spellcheck = false; f.autocomplete = "off"; f.inputMode = "numeric";
+      f.value = cfg.shown(key); f.dataset.frsp = ctl;
+      f.style.cssText = "width:220px;color:var(--text-chrome);background:var(--bg-surface)";
+      f.onmousedown = ev => ev.stopPropagation();
+      f.onkeydown = ev => { if (ev.key === "Escape") { f.blur(); return; } ev.stopPropagation(); if (ev.key === "Enter") f.blur(); };
+      /* FR-ENTRY-13/14, FR-STORE-08: numeric text is a number ("1e2" = 100, "0.25" = 0.25); a value below min (or not a
+         number) is rejected SILENTLY: the field keeps the text, the file keeps the last valid value. A BLANK field is
+         stored as 0 when committed (Tab / Enter / blur), never per keystroke (select-all + Backspace before typing).
+         FR-ENTRY-12 (MATCH stock): file-recovery.json is written ONLY on commit (the change event = Tab / Enter / blur);
+         a keystroke only refreshes the census. */
+      f.oninput = () => { if (typeof updateTitle === "function") updateTitle(); };
+      f.onchange = () => {
+        const n = FR.commitField(f.value, min, max);
+        if (typeof n === "number") cfg.set({ [key]: n });
+        if (typeof updateTitle === "function") updateTitle();
+      };
+      return f;
+    };
+    row(c, "Snapshot interval", "Minimal interval in minutes between two snapshots.", [num("int", "intervalMinutes", 525600, 0)]);
+    row(c, "History length", "Number of days the snapshots are kept for.", [num("keep", "keepDays", 36500, 1)]);
+    const view = el("button", "cpb-btn fr-view", "View"); view.type = "button"; view.dataset.frsp = "view";
+    view.onclick = ev => { ev.stopPropagation(); if (window.FR) FR.open(null); };
+    row(c, "Snapshots", "View and restore saved snapshots.", [view]);
+    const clr = el("button", "cpb-btn mod-warning fr-clear", "Clear"); clr.type = "button"; clr.dataset.frsp = "clear";
+    clr.onclick = ev => { ev.stopPropagation(); if (window.FR) FR.clearAll(); };
+    row(c, "Clear history", "Delete all snapshots.", [clr]);
+    sRowsShown = 4; sEnabledShown = 4;
+  }
+  function frTok() {
+    let t = "";
+    for (const d of document.querySelectorAll("#spage [data-frsp]")) {
+      const k = d.dataset.frsp;
+      t += " [frsp=" + k + ":" + ctr(d) + "," + String(d.tagName === "INPUT" ? d.value : "").replace(/[\]|]/g, "") + "]";
+    }
+    return t;
   }
   /* af-fix 2b: the board's settings control (canvas-nav.js) opens Settings on the Canvas pane; closing
      Settings puts back the pane it had before, so ctrl+, never lands on a pane the nav does not list */
@@ -463,7 +761,11 @@
     await openSettings();
     return true;
   }
-  function leaveCanvasPane() { if (sPane === "core-canvas") { sPane = cvPrevPane || "general"; cvPrevPane = null; } }
+  function leaveCanvasPane() {
+    if (sPane === "core-canvas") { sPane = cvPrevPane || "general"; cvPrevPane = null; }
+    else if (sPane === "core-daily-notes") { sPane = dnPrevPane || "core"; dnPrevPane = null; }   // issue #115; #425: the Core plugins pane holds its gear
+    else if (sPane === "core-file-recovery") { sPane = frPrevPane || "core"; frPrevPane = null; }   // goal fh098; #425: the Core plugins pane holds its gear
+  }
   function coreTok() {
     let t = "";
     if (sPane === "core-canvas") {
@@ -492,15 +794,30 @@
       const bb = document.getElementById("cpbrowse");
       if (bb) t += " [cpbb:" + ctr(bb) + "]";
       if (browsing && browser) t += browser.tok();
+      const rv = document.querySelector("#cpallow .cpa-revoke");
+      if (saList && rv) t += " [cpar:" + ctr(rv) + "]";
+      if (saList && document.getElementById("cpallow")) t += " [cpa:" + saList.length + "," + saList.filter(g => g.status === "outdated").length + "," + saSeq + "]";
       for (const row of document.querySelectorAll("#spage .srow[data-plugin]")) {
         const id = row.dataset.plugin, tg = row.querySelector(".toggle"), g = row.querySelector(".cpgear");
         t += " [cpt=" + id + ":" + ctr(tg) + "," + (tg.classList.contains("on") ? 1 : 0) + "," +
              (s.loaded.includes(id) ? 1 : 0) + "," + (g ? ctr(g).split(",")[0] : 0) + "]";
       }
-      for (const tg of document.querySelectorAll("#spage .toggle[data-core]")) {
+    } else if (sPane === "core") {   // #425: Options > Core plugins
+      const vis = [];
+      for (const tg of document.querySelectorAll("#spage .srow[data-core]:not([hidden]) .toggle[data-core]")) {
         const p = (host.app.internalPlugins.plugins || {})[tg.dataset.core];
+        vis.push(tg.dataset.core);
         t += " [cpc=" + tg.dataset.core + ":" + ctr(tg) + "," + (tg.classList.contains("on") ? 1 : 0) + "," + (p && p._loaded ? 1 : 0) + "]";
+        const cg = tg.parentNode && tg.parentNode.querySelector("[data-coregear]");
+        if (cg) t += " [cpcg=" + tg.dataset.core + ":" + ctr(cg) + "]";   // the row's Options gear (issue #115)
       }
+      const sb = document.getElementById("cpcsearch");
+      if (sb) t += " [cpcs:" + ctr(sb) + "]";
+      t += " [cpcl:" + vis.join("|") + "]";
+    } else if (sPane === "core-file-recovery") {
+      t += frTok();
+    } else if (sPane === "core-daily-notes") {
+      t += dailyTok();
     } else if (sPane === "core-canvas") {
       t += coreTok();
     } else if (String(sPane).startsWith("plg:") && setting.activeTab && setting.activeTab.containerEl.isConnected) {
