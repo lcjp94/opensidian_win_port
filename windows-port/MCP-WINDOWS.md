@@ -2,7 +2,7 @@
 
 Rédigé le 2026-12-16 sur `develop` 22c25ba8 (future 0.9.9).
 
-## 0. Fait le 2026-12-16 : branche `contrib/win-mcp` (locale, rien de poussé chez l'amont ni sur le fork)
+## 0. Fait le 2026-12-16 : branche `contrib/win-mcp`, [jpzk/opensidian#558](https://github.com/jpzk/opensidian/pull/558)
 
 Commits 862fff8c (le transport) et 3a550b0e (le chemin du coffre sans `\\?\` dans les questions). Le découpage en PR 1-4 du §5 a été fait en une seule branche : le transport seul ne servait à rien sans le branchement, et le diff reste petit (server.rs et bridge.rs changent de quelques lignes).
 
