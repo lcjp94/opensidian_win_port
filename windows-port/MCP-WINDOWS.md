@@ -20,7 +20,7 @@ Rédigé le 2026-12-16 sur `develop` 22c25ba8 (future 0.9.9). Rien n'est écrit 
 - `hist_locate` (`main.rs`) lit `HOME` : `std::env::var_os("HOME")?`. Sous Windows, `HOME` n'existe pas en temps normal (ni variable utilisateur ni variable machine sur ce poste). File recovery ne trouve donc jamais son dossier et n'enregistre rien. Ailleurs, l'app utilise `user_home()`, qui prend `USERPROFILE` sous Windows.
 - Lu dans le code, **non vérifié dans l'app**. Ce problème existe sans doute depuis la 0.9.8.
 - Il bloque le MCP : depuis a939eeef, « agent edits need File recovery ».
-- À faire en premier, en petite PR séparée : vérifier dans l'app, puis passer `hist_locate` sur `user_home()`, avec un test qui échoue avant et passe après.
+- Vérifié dans l'app le 2026-12-16 (aucune version enregistrée) et corrigé : [jpzk/opensidian#557](https://github.com/jpzk/opensidian/pull/557), `hist_locate` passe par `vaultlock::win_profile()` sous Windows.
 
 ## 3. Choix du transport local
 
