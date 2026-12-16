@@ -32,12 +32,14 @@ mod census; // census-gate (#30): the window-title census is opt-in (OPENSIDIAN_
 use opensidian_lib::datefmt;
 use opensidian_lib::graphq;
 use opensidian_lib::index;
+mod mcp; // Agent access (MCP): settings, socket + bridge, consent, the Host on vaultfs / index / File recovery
 mod migrate;
 #[cfg(windows)]
 mod pick_win; // the system folder dialog for choosing a vault (pick_folder)
 use opensidian_lib::outline;
 mod pdf;
 mod plugins;
+mod excalnet; // goal excal-core: the Excalidraw "Allow network access" grant (app-side, per vault identity)
 mod plugin_store;
 #[cfg(windows)]
 mod http_win; // the plugin store's HTTPS client on Windows (WinHTTP), see plugin_store::http_get
@@ -61,6 +63,7 @@ mod spawn_allow; // #74: "Always allow this program" grants (key + plugin/progra
 mod desk_http;
 mod desk_net;
 mod desk_proc;
+mod filemove; // #485: move / rename a non-note file from the explorer + its link rewrite
 mod filehist; // File recovery core plugin: local snapshots outside the vault (Sync-independent)
 mod history; // the snapshot store behind filehist (CAS + journal), std + sha2 only
 #[cfg(test)]
@@ -125,15 +128,20 @@ static FILEHIST: filehist::FileHist = filehist::FileHist::new();
 /// kill switch OPENSIDIAN_HISTORY=0.
 #[cfg(not(test))]
 fn hist_locate(root: &Path) -> Option<(PathBuf, String)> {
-    if std::env::var("OPENSIDIAN_HISTORY").is_ok_and(|v| v == "0") {
-        return None;
-    }
-    let core = settings::vcfg_in(root, &settings::VaultCfg { file: "core-plugins".into(), patch: None }).unwrap_or_default();
-    if !filehist::plugin_on(&core) {
+    if !recovery_switched_on(root) {
         return None;
     }
     let home = PathBuf::from(std::env::var_os("HOME")?);
     Some((home.join(migrate::NEW_DATA), filehist::vault_id(root)))
+}
+
+/// File recovery is switched on for `root`: its core plugin switch, and not the kill switch
+fn recovery_switched_on(root: &Path) -> bool {
+    if std::env::var("OPENSIDIAN_HISTORY").is_ok_and(|v| v == "0") {
+        return false;
+    }
+    let core = settings::vcfg_in(root, &settings::VaultCfg { file: "core-plugins".into(), patch: None }).unwrap_or_default();
+    filehist::plugin_on(&core)
 }
 
 /* Under `cargo test` the main.rs tests drive the writers against throwaway
@@ -144,9 +152,20 @@ fn hist_locate(root: &Path) -> Option<(PathBuf, String)> {
 thread_local! {
     static HIST_TEST_DATA: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
+/* a test whose vault is written from other threads (agent access sessions) names its
+   app-data dir per vault root instead */
 #[cfg(test)]
-fn hist_locate(_root: &Path) -> Option<(PathBuf, String)> {
-    HIST_TEST_DATA.with(|d| d.borrow().clone()).map(|d| (d, "test-vault".to_string()))
+static HIST_TEST_VAULTS: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn hist_test_vault(root: &Path, data: &Path) {
+    HIST_TEST_VAULTS.lock().unwrap_or_else(|e| e.into_inner()).push((root.to_path_buf(), data.to_path_buf()));
+}
+#[cfg(test)]
+fn hist_locate(root: &Path) -> Option<(PathBuf, String)> {
+    HIST_TEST_DATA
+        .with(|d| d.borrow().clone())
+        .or_else(|| HIST_TEST_VAULTS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(v, _)| v == root).map(|(_, d)| d.clone()))
+        .map(|d| (d, "test-vault".to_string()))
 }
 
 /* vaultbleed: a named point INSIDE a root+index critical path, where a test
@@ -1826,6 +1845,48 @@ fn canvas_io(v: State<Vault>, op: String, path: Option<String>, data: Option<Str
     r
 }
 
+
+/// goal excal-core: the Excalidraw core plugin's file I/O for plain `.excalidraw` drawings
+/// (canvasfs::excal_op) — `.excalidraw` leaves only, vault-confined, read / write-existing /
+/// create-new; NOT gated on plugin trust (an app feature, same class as canvas_io).
+/// `.excalidraw.md` drawings are notes: read_note / write_note.
+#[tauri::command]
+fn excal_io(v: State<Vault>, op: String, path: Option<String>, data: Option<String>) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    canvasfs::excal_op(&root, &op, path.as_deref().unwrap_or(""), data.as_deref())
+}
+/// goal excal-core: is "Allow network access" on for the open vault? Only the app-side grant
+/// (excalnet::granted, bound to the folder's identity) counts; no vault file is read.
+#[tauri::command]
+fn excal_net_get(v: State<Vault>) -> Result<bool, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    Ok(excalnet::granted(&cfg_value(), &plugins::trust_key(&root)))
+}
+
+/// goal excal-core: the ONE writer of the grant. on = true asks the native question first
+/// (consent::Kind::ExcalNet; Keep offline / closed / any failure = nothing written, Ok(false));
+/// on = false clears it without asking. Returns the grant as it is afterwards.
+#[tauri::command]
+async fn excal_net_set(win: tauri::Window, v: State<'_, Vault>, on: bool) -> Result<bool, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let key = plugins::trust_key(&root);
+    if !on {
+        cfg_update(&[excalnet::op(&key, false)?]);
+        eprintln!("[excalidraw] network access off");
+        return Ok(false);
+    }
+    if excalnet::granted(&cfg_value(), &key) {
+        return Ok(true);
+    }
+    let op = excalnet::op(&key, true)?; // no identity: refused before anything is asked
+    let slot = consent::admit()?;
+    if !consent::ask(slot, win, consent::Kind::ExcalNet, consent::excal_net_question(&key.path)).await? {
+        return Ok(false);
+    }
+    cfg_update(&[op]);
+    eprintln!("[excalidraw] network access on");
+    Ok(excalnet::granted(&cfg_value(), &key))
+}
 /// canvas_attach (canvasfs::attach): a NEW png/jpg/jpeg/gif/webp file in the
 /// vault from base64 bytes — export as image, pasted images. Vault-confined,
 /// create-new only, NOT gated on plugin trust (same class as canvas_io).
@@ -1858,25 +1919,75 @@ fn read_note(v: State<Vault>, name: String, otel: Option<perf::Ctx>) -> String {
    root is a OnceLock (a switch is refused) and the index mutex is taken before
    the bytes go down, exactly as before. */
 #[tauri::command]
-async fn write_note(app: tauri::AppHandle, name: String, content: String, otel: Option<perf::Ctx>) -> Result<(), String> {
+async fn write_note(app: tauri::AppHandle, name: String, content: String, expect: Option<String>, otel: Option<perf::Ctx>) -> Result<WriteRes, String> {
     use tauri::Manager;
     tauri::async_runtime::spawn_blocking(move || {
         let v = app.state::<Vault>();
         let bytes = content.len();
-        span_timed!(otel => "write_note", write_note_inner(&v, &name, &content), serde_json::json!({"bytes": bytes}))
+        span_timed!(otel => "write_note", write_note_inner(&v, &name, &content, expect.as_deref()), serde_json::json!({
+            "bytes": bytes,
+            // as-unlinked: cumulative lock waits behind an unlinked-mentions scan
+            "unlinked_waits": UNLINKED_WAITS.load(std::sync::atomic::Ordering::SeqCst),
+            "unlinked_wait_us": UNLINKED_WAIT_US.load(std::sync::atomic::Ordering::SeqCst)
+        })).map(|stamp| write_res(stamp, &content))
     })
     .await
     .map_err(|e| format!("write_note: {e}"))?
 }
 
-fn write_note_inner(v: &Vault, name: &str, content: &str) -> Result<(), String> {
+/* pf-save: the R11.3 save check used to read the WHOLE note back over IPC before
+   every autosave (read_note: n bytes to the UI + two LF normalisations + a
+   compare), only to learn that the disk still held the bytes this tab wrote.
+   write_note now returns the file's stamp (note_stamp: inode/size/mtime/ctime)
+   and takes it back as `expect`: under the index lock, a disk that still has
+   that stamp is written straight away (O(1) check); any other disk refuses with
+   STALE and the UI takes the full read + merge path, exactly as before. */
+const STALE: &str = "stale";
+
+/* as-encode (#474): the save result = the stamp above + the UTF-8 size of the bytes that went down.
+   The UI used to learn that size by TextEncoder-encoding the whole note on the main thread after
+   every autosave (O(note) per save, only to publish the census [svq:n,bytes]); the backend has it
+   for free: a Rust String is UTF-8 and `content.as_bytes()` is exactly what write_atomic wrote. */
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct WriteRes {
+    stamp: String,
+    bytes: usize,
+}
+
+fn write_res(stamp: String, content: &str) -> WriteRes {
+    WriteRes { stamp, bytes: content.len() }
+}
+
+fn note_stamp(root: &Path, name: &str) -> Option<String> {
+    let frel = note_rel(name)?;
+    vaultfs::Vault::open(root).and_then(|v| v.note_stamp(&frel)).ok()
+}
+
+fn write_note_inner(v: &Vault, name: &str, content: &str, expect: Option<&str>) -> Result<String, String> {
     let root = cur_vault(v).ok_or("no vault open")?;
     vault_hook("write_note:pre_lock");
     write_delay();
     // R11: lock BEFORE the write — the watcher reads+compares under this
     // lock, so it never sees our bytes on disk without them in the index
+    let held = UNLINKED_HOLD.load(std::sync::atomic::Ordering::SeqCst);
+    let t = std::time::Instant::now();
     let mut ix = v.index.lock().unwrap();
-    write_note_in(&root, &mut ix, name, content)
+    if held {
+        UNLINKED_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        UNLINKED_WAIT_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+    write_note_expect(&root, &mut ix, name, content, expect)
+}
+
+/// pf-save: write_note_in behind the optional stamp precondition; Ok = the new stamp ("" if it cannot be read)
+fn write_note_expect(root: &Path, ix: &mut Index, name: &str, content: &str, expect: Option<&str>) -> Result<String, String> {
+    if let Some(x) = expect {
+        if note_stamp(root, name).as_deref() != Some(x) {
+            return Err(STALE.into());
+        }
+    }
+    write_note_in(root, ix, name, content)?;
+    Ok(note_stamp(root, name).unwrap_or_default())
 }
 
 /* tab-dataloss test hook: OPENSIDIAN_WRITE_DELAY_MS makes every note write a SLOW
@@ -1897,6 +2008,12 @@ fn write_delay() {
    error path are testable without Tauri. Every failure is RETURNED (F1) and
    the index is upserted only after the bytes are on disk (index == disk). */
 fn write_note_in(root: &Path, ix: &mut Index, name: &str, content: &str) -> Result<(), String> {
+    write_note_in_by(root, ix, name, content, None)
+}
+
+/// [`write_note_in`] for a writer other than the editor: `by` = `agent:<name>` for a
+/// direct agent write, so File recovery records (and shows) who wrote it
+pub(crate) fn write_note_in_by(root: &Path, ix: &mut Index, name: &str, content: &str, by: Option<&str>) -> Result<(), String> {
     let rel = safe_rel(name).ok_or("invalid name")?;
     let frel = note_rel(name).ok_or("invalid name")?;
     // F3 + audit #2/#4: durable replace through the vault dir fd — parents
@@ -1908,7 +2025,10 @@ fn write_note_in(root: &Path, ix: &mut Index, name: &str, content: &str) -> Resu
     // snapshotted before it is overwritten (filehist.rs pre_write)
     FILEHIST.pre_write(root, &hist_locate, &frel);
     vaultfs::write_atomic(root, &frel, content.as_bytes()).map_err(|e| e.to_string())?;
-    FILEHIST.own_save(root, &hist_locate, &frel);
+    match by {
+        Some(b) => FILEHIST.agent_save(root, &hist_locate, &frel, b),
+        None => FILEHIST.own_save(root, &hist_locate, &frel),
+    }
     // index == disk: reparse this note, patch its outgoing edges
     // (a NEW key triggers a full in-memory edge rebuild inside upsert)
     ix.upsert(&vaultfs::rel_slash(&rel), content);
@@ -1950,6 +2070,11 @@ fn create_note(v: State<Vault>, name: String, content: Option<String>, otel: Opt
 }
 
 fn create_note_in(root: &Path, ix: &mut Index, name: &str, content: &str) -> Result<(), String> {
+    create_note_in_by(root, ix, name, content, None)
+}
+
+/// [`create_note_in`] with the writer (see [`write_note_in_by`])
+pub(crate) fn create_note_in_by(root: &Path, ix: &mut Index, name: &str, content: &str, by: Option<&str>) -> Result<(), String> {
     use std::io::Write;
     let rel = safe_rel(name).ok_or("invalid name")?;
     let frel = note_rel(name).ok_or("invalid name")?;
@@ -1961,7 +2086,10 @@ fn create_note_in(root: &Path, ix: &mut Index, name: &str, content: &str) -> Res
         })?;
     f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())?;
-    FILEHIST.own_save(root, &hist_locate, &frel);
+    match by {
+        Some(b) => FILEHIST.agent_save(root, &hist_locate, &frel, b),
+        None => FILEHIST.own_save(root, &hist_locate, &frel),
+    }
     ix.upsert(&vaultfs::rel_slash(&rel), content);
     Ok(())
 }
@@ -2097,6 +2225,26 @@ fn update_links(v: State<Vault>, old: String, new: String, otel: Option<perf::Ct
     let root = cur_vault(&v).ok_or("no vault open")?;
     let mut ix = v.index.lock().unwrap();
     Ok(span_timed!(otel => "update_links", update_links_in(&root, &mut ix, &old, &new)))
+}
+
+/* #485: move / rename ONE non-note file (filemove.rs): the File explorer's drag, "Move file to...", the palette
+   move and "Rename..." on an image, PDF, audio, video, .base, .json, ... The link rewrite follows the vault's
+   alwaysUpdateLinks + newLinkFormat and runs in the same call (computed before the move, undone if a write
+   fails). Ok(notes rewritten). */
+#[tauri::command]
+fn move_file(v: State<Vault>, old: String, new: String) -> Result<usize, String> {
+    span_timed!("move_file", (|| {
+        let root = cur_vault(&v).ok_or("no vault open")?;
+        let mut ix = v.index.lock().unwrap();
+        let (update, fmt) = (link_consent_in(&root), filemove::link_format_in(&root));
+        filemove::move_file_in(&root, &mut ix, &old, &new, update, &fmt)
+    })())
+}
+
+/// #485: the explorer rows "Detect all file extensions" adds (filemove::extra_files_in)
+#[tauri::command]
+fn tree_extra_files(v: State<Vault>) -> Vec<String> {
+    cur_vault(&v).map(|r| filemove::extra_files_in(&r)).unwrap_or_default()
 }
 
 /* R34.8 — CONSENT IS REMEMBERED IN THE VAULT, not in the session. Measured on
@@ -2405,7 +2553,7 @@ fn rename_note(v: State<Vault>, old: String, new: String, otel: Option<perf::Ctx
 
    WHERE IT GOES. Obsidian says "moved to your system trash". This app cannot
    honestly say that: `sandbox.rs::write_roots` grants write access to /tmp,
-   /dev, /run, /var/tmp, ~/.cache, ~/.local/share/dev.koto.opensidian, the vault
+   /dev, /run, /var/tmp, ~/.cache, ~/.local/share/com.madewithtea.opensidian, the vault
    and the config file — and to nothing else. ~/.local/share/Trash is NOT in
    that set, so under an enforced Landlock ruleset (which the box enforces) an
    XDG trash move is EACCES, and widening the ruleset to reach a directory full
@@ -2659,6 +2807,37 @@ pub(crate) fn cfg_try_update(ops: &[cfgstore::Op]) -> Result<(), String> {
     match spawner::client() {
         Some(c) => c.cfg(ops), // confined: the unconfined spawner applies the Ops
         None => cfgstore::update_in(&vaultlock::env_lock_dir(), &cfg_path(), ops).map(|_| ()),
+    }
+}
+
+/* dev-red3: the update check's bookkeeping file (updates.rs "the update state file"), next to
+   the config. Same shape as cfg_value / cfg_update: a confined window asks the spawner (it has no
+   rule on $HOME), an unconfined one does the locked RMW itself (cfgstore::update_state_in: only
+   the update-state Ops, atomic rename, 0600). */
+fn upd_state_path() -> PathBuf {
+    cfg_path().with_file_name(updates::STATE_FILE)
+}
+
+pub(crate) fn upd_state_value() -> serde_json::Value {
+    if let Some(c) = spawner::client() {
+        return c.read_upd_state().unwrap_or_else(|e| {
+            eprintln!("update state read failed: {e}");
+            serde_json::json!({})
+        });
+    }
+    cfgstore::read_value_in(&vaultlock::env_lock_dir(), &upd_state_path())
+}
+
+pub(crate) fn upd_state_try_update(ops: &[cfgstore::Op]) -> Result<(), String> {
+    match spawner::client() {
+        Some(c) => c.upd_state(ops),
+        None => cfgstore::update_state_in(&vaultlock::env_lock_dir(), &upd_state_path(), ops).map(|_| ()),
+    }
+}
+
+pub(crate) fn upd_state_update(ops: &[cfgstore::Op]) {
+    if let Err(e) = upd_state_try_update(ops) {
+        eprintln!("update state write failed: {e}");
     }
 }
 
@@ -2959,6 +3138,7 @@ fn pick_vault_inner(app: &tauri::AppHandle, win: &tauri::Window, v: &State<Vault
     }
     bind_vault(v, &p)?; // Err once bound: a live process is never re-rooted
     persist_vault(&p);
+    agent_sync(app);
     Ok(p.display().to_string())
 }
 
@@ -3025,6 +3205,7 @@ fn create_vault(app: tauri::AppHandle, win: tauri::Window, v: State<Vault>, pare
         }
         bind_vault(&v, &p)?;
         persist_vault(&p);
+        agent_sync(&app);
         Ok(p.display().to_string())
     })
 }
@@ -3397,6 +3578,12 @@ impl spawner::Handler for LiveSpawner {
     }
     fn read_cfg(&self) -> serde_json::Value {
         cfgstore::read_value_in(&vaultlock::env_lock_dir(), &cfg_path())
+    }
+    fn upd_state(&self, ops: &[cfgstore::Op]) -> Result<(), String> {
+        cfgstore::update_state_in(&vaultlock::env_lock_dir(), &upd_state_path(), ops).map(|_| ())
+    }
+    fn read_upd_state(&self) -> serde_json::Value {
+        cfgstore::read_value_in(&vaultlock::env_lock_dir(), &upd_state_path())
     }
     fn list_dirs(&self, path: &str) -> Vec<String> {
         list_dirs_here(path)
@@ -4592,6 +4779,37 @@ impl<'a> TaskScan<'a> {
     }
 }
 
+/// #533: the note's frontmatter, blanked for the markdown parser: a "---" FIRST line up to the next "---"
+/// or "..." line (trailing spaces/tabs allowed, the rule of ui/props-model.js parse) becomes empty lines,
+/// so it renders to nothing and every later line keeps its number. pulldown-cmark's own metadata blocks
+/// (ENABLE_YAML_STYLE / PLUSES_DELIMITED) are OFF: they also opened at a "---" pair LATER in the note,
+/// which swallowed a thematic break, a setext heading's text and the break after it.
+/// An unclosed top "---" is not frontmatter: it stays a thematic break.
+fn blank_frontmatter(src: &str) -> std::borrow::Cow<'_, str> {
+    let is = |l: &str, m: &str| l.trim_end_matches(['\n', '\r', ' ', '\t']) == m;
+    let mut lines = src.split_inclusive('\n');
+    match lines.next() {
+        Some(first) if is(first, "---") => {}
+        _ => return std::borrow::Cow::Borrowed(src),
+    }
+    let mut n = 1usize;
+    for l in lines {
+        n += 1;
+        if is(l, "---") || is(l, "...") {
+            let mut end = 0usize;
+            for l in src.split_inclusive('\n').take(n) {
+                end += l.len();
+            }
+            let mut out = "\n".repeat(n);
+            if !src[..end].ends_with('\n') {
+                out.pop(); // the closer is the last line, without a newline
+            }
+            out.push_str(&src[end..]);
+            return std::borrow::Cow::Owned(out);
+        }
+    }
+    std::borrow::Cow::Borrowed(src)
+}
 /// deep-tasks QE16: Obsidian comments `%%...%%` (inline or across lines) render as
 /// nothing in the reading view and in a plugin's MarkdownRenderer.render — stock shows
 /// a tasks group heading "%%3%%Normal priority" as "Normal priority". The comment's
@@ -4849,6 +5067,8 @@ fn render_with_br(content: &str, notes: &[String], imgs: &[String], reading: boo
     // deep-tasks QE16: the reading render drops %%comments%% (newlines kept, so line maps hold)
     let stripped = if reading { strip_comments(content) } else { std::borrow::Cow::Borrowed(content) };
     let content: &str = &stripped;
+    let fm = blank_frontmatter(content);
+    let content: &str = &fm;
     // Security (docs/security-review.md H1): .md files are untrusted, so raw
     // HTML events are demoted to text (push_html escapes Text). Wikilinks are
     // linkified at the EVENT level — label and data-note attr escaped — so our
@@ -4865,6 +5085,10 @@ fn render_with_br(content: &str, notes: &[String], imgs: &[String], reading: boo
     // SMART_PUNCTUATION would curl quotes/apostrophes inside link targets,
     // breaking [[name]] -> filename fidelity
     let mut opts = Options::all();
+    // #533: frontmatter is blanked above (blank_frontmatter); pulldown's metadata blocks also opened at a
+    // "---" pair later in the note and swallowed it
+    opts.remove(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    opts.remove(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS);
     opts.remove(Options::ENABLE_WIKILINKS);
     opts.remove(Options::ENABLE_SMART_PUNCTUATION);
     // #59: GFM "alerts" would eat a bare `> [!note]` line (5 types only, no fold, no
@@ -5149,7 +5373,11 @@ fn render_with_br(content: &str, notes: &[String], imgs: &[String], reading: boo
 /// renderer the first time either changed. Depth 0 only: a nested paragraph
 /// inside a list item is not a top-level element.
 fn block_lines_of(content: &str) -> Vec<u32> {
+    let fm = blank_frontmatter(content); // #533: as the renderer (no pulldown metadata blocks)
+    let content: &str = &fm;
     let mut opts = Options::all();
+    opts.remove(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    opts.remove(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS);
     opts.remove(Options::ENABLE_WIKILINKS);
     opts.remove(Options::ENABLE_SMART_PUNCTUATION);
     opts.remove(Options::ENABLE_GFM); // #59: same options as the renderer (callouts are ours)
@@ -5350,17 +5578,59 @@ struct Mention {
 /// occurrences of this note's basename (case-insensitive), from the index
 #[tauri::command]
 fn unlinked_mentions(v: State<Vault>, name: String) -> Vec<Mention> {
-    span_timed!("unlinked_mentions", {
-        let ix = v.index.lock().unwrap();
-        unlinked_in(&ix, &name)
-    })
+    span_timed!("unlinked_mentions", unlinked_mentions_inner(&v, &name))
 }
 
-/// the pure core of `unlinked_mentions` (goal editordos: testable without Tauri)
+/* as-unlinked (#474): the Backlinks pane asks for unlinked mentions on every note
+   open, and the answer is a scan of every note's bytes. write_note (the autosave)
+   takes the same index lock, so any time the scan spends holding it is time the
+   save waits. UNLINKED_HOLD is up while this path holds the index lock; write_note
+   counts (UNLINKED_WAITS) and times (UNLINKED_WAIT_US) the lock waits that started
+   while it was up, and reports both on its span. */
+static UNLINKED_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNLINKED_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UNLINKED_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// UNLINKED_HOLD up for the guard's life (down on drop, also on panic)
+struct UnlinkedHold;
+impl UnlinkedHold {
+    fn up() -> Self {
+        UNLINKED_HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
+        UnlinkedHold
+    }
+}
+impl Drop for UnlinkedHold {
+    fn drop(&mut self) {
+        UNLINKED_HOLD.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn unlinked_mentions_inner(v: &Vault, name: &str) -> Vec<Mention> {
+    // as-unlinked: under the lock only the O(notes) snapshot (refcount bumps, no
+    // byte copied); the O(vault bytes) scan runs with the lock free, so a save
+    // that arrives mid-scan is written at once instead of queueing behind it
+    let docs = {
+        let ix = v.index.lock().unwrap();
+        let _hold = UnlinkedHold::up();
+        ix.docs_snapshot()
+    };
+    vault_hook("unlinked_mentions:scan");
+    unlinked_docs(docs.iter().map(|(n, c)| (n.as_str(), &**c)), name)
+}
+
+/// the pure core of `unlinked_mentions` over the locked index (goal editordos: testable
+/// without Tauri); the command itself scans an unlocked snapshot, see unlinked_mentions_inner
+#[cfg(test)]
 fn unlinked_in(ix: &Index, name: &str) -> Vec<Mention> {
+    unlinked_docs(ix.docs().map(|(n, c, _)| (n, c)), name)
+}
+
+/// as-unlinked: the scan over any (name, content) stream in index order — the
+/// locked index (unlinked_in) and an unlocked snapshot give the same answer
+fn unlinked_docs<'a>(docs: impl Iterator<Item = (&'a str, &'a str)>, name: &str) -> Vec<Mention> {
     let base = name.rsplit('/').next().unwrap_or(name);
     let mut out = Vec::new();
-    for (n, c, _) in ix.docs() {
+    for (n, c) in docs {
         if n == name {
             continue;
         }
@@ -5948,6 +6218,36 @@ fn wframe_own_inset(w: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "linux"))]
 fn wframe_own_inset(_w: &tauri::WebviewWindow) {}
 
+/// #444 "resize mouse appears even when maximized": ui/main.js hides its eight resize grips while
+/// the window is maximized or fullscreen (wrzPaint, from win_rect's GDK state). The page must hear
+/// EVERY state change, whoever made it (our button, a double-click on the strip, a keyboard chord,
+/// the WM's own keys or menu): GDK's window-state-event is that one place. A maximize that keeps
+/// the size (a window already as big as the screen) fires no DOM resize, so this is not optional.
+/// No payload: the page re-asks win_rect (the state it paints from stays one source).
+#[cfg(target_os = "linux")]
+fn win_state_events(w: &tauri::WebviewWindow) {
+    let w2 = w.clone();
+    let r = w.run_on_main_thread(move || {
+        use gtk::prelude::WidgetExt;
+        let Ok(gw) = w2.gtk_window() else {
+            eprintln!("[win_state] no GTK window: state changes reach the page only through resize/focus");
+            return;
+        };
+        let w3 = w2.clone();
+        gw.connect_window_state_event(move |_, e| {
+            use tauri::Emitter;
+            eprintln!("[win_state] changed={:?} now={:?}", e.changed_mask(), e.new_window_state());
+            let _ = w3.emit("win-state", ());
+            gtk::glib::Propagation::Proceed
+        });
+    });
+    if let Err(e) = r {
+        eprintln!("[win_state] could not wire window-state-event: {e}");
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn win_state_events(_w: &tauri::WebviewWindow) {}
+
 /// the response hook of the page window: an HTML page (the only responses
 /// Tauri gives a CSP header) gets the header of the vault's trust state
 fn page_csp(h: &tauri::AppHandle, res: &mut tauri::http::Response<std::borrow::Cow<'static, [u8]>>) {
@@ -6097,6 +6397,9 @@ fn page_window(app: &tauri::AppHandle, wc: &tauri::utils::config::WindowConfig) 
     let b = b.initialization_script(&i18n_init_js());
     // #281: the boot theme is on <html> before the first paint (style.css keys the pre-JS palette on it)
     let b = b.initialization_script(&theme_init_js(get_theme().as_deref()));
+    // t2fix-b links: is the screen composited, on <html data-oscomp> before ui/boot.js (Round needs a compositor)
+    let cj = comp_init_js(screen_composited());
+    let b = if cj.is_empty() { b } else { b.initialization_script(&cj) };
     // census-gate: the title census exists only when opted in (census.rs); off = no script, no flag
     let b = if census::on() { b.initialization_script(census::INIT_JS) } else { b };
     #[cfg(feature = "devui")]
@@ -6162,6 +6465,16 @@ fn page_window(app: &tauri::AppHandle, wc: &tauri::utils::config::WindowConfig) 
         // #281: a page load (started / finished) is a boot step for the fail-open reveal timer
         BOOT_GATE.progress();
         if p.event() == tauri::webview::PageLoadEvent::Started {
+            // goal ftree-fast: the hidden vault-boot window is mapped when its page STARTS loading,
+            // like stock (~270 ms after launch); ui/boot.js covers the page in one colour until the
+            // workspace is in, so the user still sees it arrive in one step (#281). Only the first
+            // load of an armed boot (the gate is taken once); boot.js / enterVault's boot_reveal are
+            // then no-ops.
+            if BOOT_GATE.armed() {
+                use tauri::Manager;
+                let app = w.app_handle().clone();
+                reveal::ready(&BOOT_GATE, |why| boot_show(&app, why));
+            }
             audiorec::page_started(w.label());
             use tauri::Manager;
             rec_close(w.app_handle(), w.label());
@@ -6180,6 +6493,8 @@ fn page_window(app: &tauri::AppHandle, wc: &tauri::utils::config::WindowConfig) 
     // R33 (T2 099 wmframe): the frame's resize grips are ours, not tauri's 5 px inset. FIRST
     // with_webview after build: it must run before sec_clip_gate connects its own press handler.
     wframe_own_inset(&w);
+    // #444: every WM state change (maximize / fullscreen / restore) reaches the page (resize grips)
+    win_state_events(&w);
     // #116: the microphone gate (audio-only, armed by the core recorder; audiorec.rs)
     audiorec::install(&w);
     // 09-F1: audiorec has no WebView2 hook; this gate answers every permission request
@@ -6557,6 +6872,349 @@ async fn security_restart(app: tauri::AppHandle, win: tauri::Window, v: State<'_
     winsize_save(&win, r, "restart");
     app.exit(0);
     Ok(pid)
+}
+
+/* agent access (MCP), Settings › Agent access: the stored state for this window's vault.
+   gate: trust — read only; the vault id is derived in Rust from the window's own vault
+   (filehist::vault_id of cur_vault), never taken from page args. */
+#[tauri::command]
+fn agent_get(v: tauri::State<'_, Vault>) -> Result<serde_json::Value, String> {
+    let p = cur_vault(&v).ok_or("no vault is open in this window")?;
+    let mut r = agent_report(&mcp::cfg::Key::of(&p), &p);
+    // for the connect snippets: this vault (--vault) and how this copy was installed
+    r["path"] = serde_json::json!(p.to_string_lossy());
+    // Windows: the snippets name this exe by its path (an installer puts no `opensidian` on the PATH)
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        r["exe"] = serde_json::json!(exe.to_string_lossy());
+    }
+    r["install"] = serde_json::json!(if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else if std::env::var_os("FLATPAK_ID").is_some() {
+        "flatpak"
+    } else {
+        "linux"
+    });
+    Ok(r)
+}
+
+/// the stored state as this folder sees it (an entry made for another folder at the same
+/// path reads as the defaults) + what the runtime serves now (running, sockets, clients)
+/// "fileRecovery": whether File recovery is on for this vault (agent edits need it; the
+/// page says so next to the Edit mode)
+fn agent_report(key: &mcp::cfg::Key, root: &Path) -> serde_json::Value {
+    let mut r = mcp::cfg::report(&mcp::cfg::Access::from_cfg(&cfg_value()).view(key), &key.id);
+    r["fileRecovery"] = serde_json::json!(recovery_switched_on(root));
+    if let Some(rt) = mcp::server::RUNTIME.get() {
+        r["running"] = serde_json::json!(rt.is_on());
+        r["sockets"] = serde_json::json!(rt.sockets());
+        r["clients"] = serde_json::json!(rt.clients());
+        r["tcpAddrs"] = serde_json::json!(rt.tcp_addrs().iter().map(|a| a.to_string()).collect::<Vec<_>>());
+    }
+    if r.get("running").is_none() {
+        r["running"] = serde_json::json!(false);
+        r["clients"] = serde_json::json!([]);
+    }
+    if r.get("tcpAddrs").is_none() {
+        r["tcpAddrs"] = serde_json::json!([]);
+    }
+    r
+}
+
+/* agent access: Settings › Agent access › Show token. The token is shown in a NATIVE window
+   (consent::show_token: the token once, a native Copy button writing the system clipboard);
+   the command returns nothing, so the token never reaches the page. Bounded by the page gate
+   like agent_set (one window at a time, the per-minute cap).
+   gate: the vault is the window's own (Rust), never a page arg; an entry made for another
+   folder at the same path has no token. Never logged. */
+#[tauri::command]
+async fn agent_token_show(win: tauri::Window, v: tauri::State<'_, Vault>) -> Result<(), String> {
+    let p = cur_vault(&v).ok_or("no vault is open in this window")?;
+    let key = mcp::cfg::Key::of(&p);
+    let token = mcp::cfg::native_token(&mcp::cfg::Access::from_cfg(&cfg_value()).view(&key), &key.id)
+        .ok_or("agent access: this vault has no token yet (switch the TCP port on first)")?;
+    let mut ticket = mcp::cfg::PageTicket::take()?;
+    let path = p.to_string_lossy().into_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let r = consent::show_token(&win, &path, token);
+        // closing the token window is not a Cancel: no cooldown
+        ticket.allowed();
+        drop(ticket);
+        r
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/* agent access: bring this process's agent socket server (mcp/server.rs) in line with the
+   stored settings — called once the vault is bound (boot, picker, create) and after every
+   agent_set. Not a command. The runtime is made the first time access is on (then the claim
+   spool is read); off stops it at once (sessions closed, sockets removed). The connect
+   question goes to this window through consent::ask_sync; nothing else answers it. */
+fn agent_sync(app: &tauri::AppHandle) {
+    use tauri::{Emitter, Manager};
+    let Some(root) = cur_vault(&app.state::<Vault>()) else { return };
+    let key = mcp::cfg::Key::of(&root);
+    let mut access = mcp::cfg::Access::from_cfg(&cfg_value());
+    // an entry written before per-vault access is tied to this folder on its first boot
+    // here, so a different folder later put at the same path inherits nothing
+    if let Some(b) = mcp::cfg::bind_legacy(&access, &key) {
+        match cfg_try_update(&[cfgstore::Op::Agent(b)]) {
+            Ok(()) => access = mcp::cfg::Access::from_cfg(&cfg_value()),
+            Err(e) => eprintln!("[agent] binding the entry to this folder: {e}"),
+        }
+    }
+    // only this vault's own switch (and the master switch) serves it
+    if mcp::server::RUNTIME.get().is_none() && !access.served(&key) {
+        return;
+    }
+    let mut made = false;
+    let rt = mcp::server::RUNTIME.get_or_init(|| {
+        made = true;
+        let (ha, he, hu, hd, hp) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
+        let env = mcp::sock::Env::current();
+        let vault_id = key.id.clone();
+        let (persist_id, persist_folder) = (key.id.clone(), key.folder.clone());
+        let conf = mcp::server::Conf {
+            // next to File recovery's <app data>/history/<vault id>/, outside the vault
+            state_dir: Some(mcp::server::state_dir(&Path::new(&user_home()).join(migrate::NEW_DATA), &vault_id)),
+            vault_id,
+            folder: key.folder.clone(),
+            // Windows: without canonicalize's \\?\ prefix, the path the questions show
+            root: {
+                let r = root.canonicalize().unwrap_or_else(|_| root.clone());
+                #[cfg(windows)]
+                let r = desk_proc::plain(&r);
+                r
+            },
+            // a fresh random dir when there is no per-user runtime dir (never a name
+            // someone else could make first)
+            sock_dir: mcp::sock::serve_dir(&env).unwrap_or_else(|e| {
+                eprintln!("[agent] {e}");
+                mcp::sock::dir_for(&env)
+            }),
+            uid: env.uid,
+            ask: Arc::new(move |k, q| match ha.webview_windows().values().next() {
+                Some(w) => consent::ask_sync(&w.as_ref().window(), k, q),
+                None => false, // no window to ask in: no
+            }),
+            // a refused call (mcp::denied): the same window, never queued behind another question
+            ask_denied: Arc::new(move |q| match hd.webview_windows().values().next() {
+                Some(w) => consent::ask_denied_sync(&w.as_ref().window(), q),
+                None => mcp::denied::Reply::NotShown,
+            }),
+            // what the user's answer stores (Allow always / Always deny): validated changes,
+            // written to this folder's entry through the one config writer, then in force
+            persist: Arc::new(move |changes: Vec<mcp::cfg::Change>| {
+                let mut ops = Vec::new();
+                if let Some(folder) = persist_folder.clone() {
+                    ops.push(cfgstore::Op::Agent(mcp::cfg::Change::Bind { vault: persist_id.clone(), folder }));
+                }
+                ops.extend(changes.iter().cloned().map(cfgstore::Op::Agent));
+                cfg_try_update(&ops)?;
+                eprintln!("[agent] set from a denied-call answer {changes:?}");
+                agent_sync(&hp);
+                Ok(())
+            }),
+            events: Arc::new(move |name: &str, payload: &serde_json::Value| {
+                // the title marker follows the session table: on while >= 1 agent is connected
+                if name == mcp::server::EV_SESSIONS {
+                    let on = payload["clients"].as_array().is_some_and(|c| !c.is_empty());
+                    if audiorec::agent_set_on(on) {
+                        agent_indicator(&he);
+                    }
+                }
+                let _ = he.emit(name, payload.clone());
+            }),
+        };
+        let shared = Arc::new(mcp::host::Shared::default());
+        // ui_show / command_run: a typed agent:intent event, never text the page evaluates
+        *shared.ui.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |ev: &serde_json::Value| {
+            !hu.webview_windows().is_empty() && hu.emit("agent:intent", ev.clone()).is_ok()
+        }));
+        let v = app.state::<Vault>();
+        mcp::server::Runtime::new(conf, Arc::clone(&v.index), shared)
+    });
+    if let Err(e) = rt.apply(&access) {
+        eprintln!("[agent] {e}");
+    }
+    if made {
+        // the spool is read on its own thread, never on the one that starts the app, and after
+        // apply: claims are taken only while access is on for this vault
+        let (srt, dir) = (Arc::clone(rt), mcp::bridge::spool_dir(Path::new(&user_home())));
+        let spawned = std::thread::Builder::new().name("agent-spool".into()).spawn(move || {
+            let n = srt.ingest_spool(&dir);
+            if n > 0 {
+                eprintln!("[agent] {n} spooled claim(s) submitted");
+            }
+        });
+        if let Err(e) = spawned {
+            eprintln!("[agent] spool: {e}");
+        }
+    }
+}
+
+/* agent access: the window title marker (audiorec::AGENT_MARK, "● Agent connected — …", first) while an
+   agent is connected, set from Rust like the recording mark (rec_indicator): Linux = a GTK
+   notify::title hook per app window re-applies it on every title change, so the page's own
+   setTitle cannot drop it; removed with the mark when the last session ends. macOS / other = a
+   thread re-applies it every REC_MARK_TICK while connected. Not a command. */
+#[cfg(target_os = "linux")]
+thread_local! {
+    static AGENT_TITLE_HOOK: std::cell::RefCell<std::collections::HashMap<String, gtk::glib::SignalHandlerId>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(target_os = "linux")]
+fn agent_indicator(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    for w in app.webview_windows().into_values() {
+        let w2 = w.clone();
+        let r = w.run_on_main_thread(move || {
+            use gtk::glib::prelude::ObjectExt;
+            use gtk::prelude::GtkWindowExt;
+            let Ok(gw) = w2.gtk_window() else { return };
+            let lab = w2.label().to_string();
+            let l2 = lab.clone();
+            // title_with = all three marks in one order (recording, camera, agent marker)
+            let fix = move |gw: &gtk::ApplicationWindow| {
+                let cur = gw.title().map(|t| t.to_string()).unwrap_or_default();
+                if let Some(t) = audiorec::title_with(&cur, audiorec::indicator_on(&l2), audiorec::cam_on(&l2)) {
+                    gw.set_title(&t);
+                }
+            };
+            let on = audiorec::agent_on();
+            AGENT_TITLE_HOOK.with(|h| {
+                let mut h = h.borrow_mut();
+                if let Some(id) = h.remove(&lab) {
+                    gw.disconnect(id);
+                }
+                fix(&gw);
+                if on {
+                    let id = gw.connect_notify_local(Some("title"), move |gw, _| fix(gw));
+                    h.insert(lab, id);
+                }
+            });
+        });
+        if let Err(e) = r {
+            eprintln!("[agent] title suffix not applied: {e}");
+        }
+    }
+    eprintln!("[agent] title suffix {}", if audiorec::agent_on() { "on" } else { "off" });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn agent_indicator(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let fix = |app: &tauri::AppHandle| {
+        for w in app.webview_windows().into_values() {
+            if let Ok(cur) = w.title() {
+                if let Some(t) = audiorec::title_with(&cur, audiorec::indicator_on(w.label()), audiorec::cam_on(w.label())) {
+                    let _ = w.set_title(&t); // reason: a window being destroyed takes its title with it
+                }
+            }
+        }
+    };
+    fix(app);
+    if audiorec::agent_on() {
+        let a = app.clone();
+        std::thread::spawn(move || {
+            while audiorec::agent_on() {
+                fix(&a);
+                std::thread::sleep(audiorec::REC_MARK_TICK);
+            }
+            fix(&a); // the last session ended: take the suffix down
+        });
+    }
+    eprintln!("[agent] title suffix {}", if audiorec::agent_on() { "on" } else { "off" });
+}
+
+/* agent access: end one connected agent session (Settings › Agent access › Connected clients).
+   gate: trust — it only takes access away; the id names a session in Rust's own table of this
+   process's vault (nothing from the page reaches a path or a socket). */
+#[tauri::command]
+fn agent_revoke(id: u64) -> bool {
+    mcp::server::RUNTIME.get().is_some_and(|rt| rt.revoke(id))
+}
+
+/* agent access: the activity feed (every agent call of this process's vault, oldest first).
+   gate: trust — read only, Rust's own in-memory log; no page args. */
+#[tauri::command]
+fn agent_activity() -> Vec<serde_json::Value> {
+    mcp::server::RUNTIME.get().map(|rt| rt.activity()).unwrap_or_default()
+}
+
+/* agent access (MCP): one settings change, or one Save of several ({"batch": [...]}).
+   gate: consent — EVERY change asked for by a page (the Settings page, a plugin, the devtools:
+   switching on AND off, mode up AND down, tools, commands, folders, the TCP port, its address,
+   names and token, the Read all / Write all switches) is written only after the native Agent
+   dialog's Allow, which shows the vault and each change as before -> after (mcp::cfg::
+   page_question). One request = one dialog. The page gate (mcp::cfg::PAGE_GATE: one open, a
+   cooldown after Cancel, a per-minute cap) bounds the requests instead of the shared consent
+   queue. Cancel is the default and writes nothing; nothing answers it for the user. The vault
+   is the window's own (Rust), never a page arg; the state goes to cfgstore, never .obsidian/. */
+#[tauri::command]
+async fn agent_set(win: tauri::Window, v: tauri::State<'_, Vault>, change: serde_json::Value) -> Result<serde_json::Value, String> {
+    let p = cur_vault(&v).ok_or("no vault is open in this window")?;
+    let key = mcp::cfg::Key::of(&p);
+    let id = key.id.clone();
+    let changes = mcp::cfg::changes_from_page(&change, &id)?;
+    for c in &changes {
+        mcp::cfg::require_identity(&key, c)?;
+    }
+    // decided against this folder's view: an entry of another folder at this path counts
+    // as absent (off)
+    let stored = mcp::cfg::Access::from_cfg(&cfg_value()).view(&key);
+    let token_missing = stored.vault(&id).tcp.token.is_empty();
+    let path = p.to_string_lossy().into_owned();
+    let Some((changes, q)) = mcp::cfg::page_question(&stored, changes, &path, &id)? else {
+        // nothing would change: nothing asked, nothing written
+        return Ok(agent_report(&key, &p));
+    };
+    // a second request while one is open, one during the cooldown or over the cap: refused
+    let mut ticket = mcp::cfg::PageTicket::take()?;
+    let app = tauri::Manager::app_handle(&win).clone();
+    let (yes, ticket) = tauri::async_runtime::spawn_blocking(move || {
+        let yes = consent::ask_page_sync(&win, &ticket, q);
+        if yes {
+            ticket.allowed();
+        }
+        (yes, ticket)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    drop(ticket);
+    if yes {
+        let mut ops = Vec::new();
+        // every per-vault change is written to an entry bound to THIS folder (a Bind
+        // replaces an entry of another folder with a fresh, off one)
+        if let Some(folder) = key.folder.clone() {
+            if changes.iter().any(|c| c.vault().is_some()) {
+                ops.push(cfgstore::Op::Agent(mcp::cfg::Change::Bind { vault: id.clone(), folder }));
+            }
+        }
+        let tcp_on = changes.iter().any(|c| matches!(c, mcp::cfg::Change::TcpOn { on: true, .. }));
+        let token_given = changes.iter().any(|c| matches!(c, mcp::cfg::Change::TcpToken { .. }));
+        ops.extend(changes.iter().cloned().map(cfgstore::Op::Agent));
+        // the first time TCP goes on, the vault gets its token (OS RNG, config only)
+        if tcp_on && token_missing && !token_given {
+            let token = mcp::cfg::new_token();
+            if token.is_empty() {
+                return Err("agent access: no OS randomness for a token; TCP stays off".into());
+            }
+            ops.push(cfgstore::Op::Agent(mcp::cfg::Change::TcpToken { vault: id.clone(), token }));
+        }
+        cfg_try_update(&ops)?;
+        eprintln!("[agent] set {changes:?}"); // a token prints redacted (cfg::Secret)
+    } else {
+        eprintln!("[agent] set: cancelled in the confirm, nothing written");
+    }
+    // in force now: on binds, off closes every session and removes the socket, a policy
+    // change reaches every live session (mcp/server.rs)
+    agent_sync(&app);
+    Ok(agent_report(&key, &p))
 }
 
 #[tauri::command]
@@ -7003,12 +7661,16 @@ fn set_quickfont(v: State<Vault>, size: Option<i64>, action: Option<bool>) -> Re
    #439: the same pair carries Appearance > Window corners, kind "corners" =
    appearance.json "opensidianWindowCorners" (themefs::window_corners: "round" |
    "square", absent = round) — one more small string of the same file, so no new
-   command (the command surface and its perf-coverage pin stay as they are). */
+   command (the command surface and its perf-coverage pin stay as they are).
+   #538: Appearance > Font "Cursor style" rides the same pair, kind "caret" =
+   appearance.json "opensidianCaretStyle" (themefs::caret_style: integer 0..6, absent /
+   unknown = 0 Default; set_caret_style accepts one digit "0".."6" only). */
 #[tauri::command]
 fn get_fonts(v: State<Vault>) -> Result<std::collections::BTreeMap<String, String>, String> {
     let root = cur_vault(&v).ok_or("no vault open")?;
     let mut m: std::collections::BTreeMap<String, String> = themefs::fonts(&root).into_iter().map(|(k, s)| (k.to_string(), s)).collect();
     m.insert("corners".into(), themefs::window_corners(&root).into());
+    m.insert("caret".into(), themefs::caret_style(&root).to_string());
     Ok(m)
 }
 
@@ -7017,6 +7679,9 @@ fn set_font(v: State<Vault>, kind: String, value: String) -> Result<(), String> 
     let root = cur_vault(&v).ok_or("no vault open")?;
     if kind == "corners" {
         return themefs::set_window_corners(&root, &value);
+    }
+    if kind == "caret" {
+        return themefs::set_caret_style(&root, &value);
     }
     themefs::set_font(&root, &kind, &value)
 }
@@ -8741,6 +9406,13 @@ fn watch_tick(v: &Vault, prev: &mut Option<(PathBuf, watcher::Snapshot)>) -> wat
             *prev = Some((root.clone(), s)); // bind's pre-index walk, not this tick's
         }
     }
+    // pf-index (#474): no vault event since the last walk -> no walk (watcher.rs, THE WALK GATE).
+    // The gate is asked on every tick: it watches before its first walk and drains its queue.
+    if !watcher::gate_wants_walk(&root) && matches!(&*prev, Some((r, _)) if *r == root) {
+        FILEHIST.ensure_open(&root, &hist_locate);
+        FILEHIST.tick(&root);
+        return watcher::Change::default();
+    }
     let mut cur = watcher::snapshot(&root);
     let mut hist_oversized: Vec<String> = Vec::new(); // FR-STORE-33, see watcher::healed_changed
     let change = match &*prev {
@@ -8777,8 +9449,9 @@ fn watch_tick(v: &Vault, prev: &mut Option<(PathBuf, watcher::Snapshot)>) -> wat
                 watcher::Change::default()
             } else {
                 vault_hook("watch_tick:pre_lock");
+                let feed = agent_feed_on(); // decided before the index lock: it takes no lock under it
                 let mut ix = v.index.lock().unwrap();
-                let c = span_timed!("watcher_reconcile", watcher::reconcile(&root, &d, &mut ix));
+                let c = span_timed!("watcher_reconcile", watcher::reconcile_with(&root, &d, &mut ix, feed));
                 // #289 review: an added note whose read failed is retried next tick (no log:
                 // a note that stays unreadable would print on every tick)
                 watcher::forget_unread(&d, &ix, &mut cur);
@@ -8810,8 +9483,22 @@ fn watch_tick(v: &Vault, prev: &mut Option<(PathBuf, watcher::Snapshot)>) -> wat
         }
     }
     FILEHIST.tick(&root);
+    agent_observe(&change);
     *prev = Some((root, cur));
     change
+}
+
+/* agent access provenance feed (mcp-design §11.6 / §11.9): the watcher hands its external
+   note changes, with the index's text from before each one, to the agent runtime while
+   access is on. Called with NO index lock held (the runtime's vault state lock is taken
+   by tool calls that then write through the index). */
+fn agent_feed_on() -> bool {
+    mcp::server::RUNTIME.get().is_some_and(|rt| rt.is_on())
+}
+fn agent_observe(c: &watcher::Change) {
+    if let Some(rt) = mcp::server::RUNTIME.get() {
+        rt.observe(c);
+    }
 }
 
 /* File recovery external-edit capture: what the watcher reports as external
@@ -9176,6 +9863,12 @@ fn win_gesture(
     // gesture that never happened — an iteration was spent on that ambiguity, with
     // four resizes landing pixel-perfect while the census still showed the previous
     // one. This line is written by the process that actually moves the window.
+    // #444: never resize a maximized / fullscreen window (the page hides its grips then; this is the
+    // native backstop for a press that raced the state change). Its own line, so [win_gesture] stays the
+    // witness of a gesture that WAS applied.
+    if resize_refused(&win, &dir) {
+        return Ok(());
+    }
     eprintln!("[win_gesture] dir={dir} anchor={x},{y},{w}x{h} d={dx},{dy}");
     let (nx, ny, nw, nh) =
         gesture_rect(&dir, (x, y, w, h), dx, dy).ok_or_else(|| format!("unknown gesture direction: {dir}"))?;
@@ -9424,6 +10117,23 @@ fn drag_path_here(measured: &'static str) -> &'static str {
     }
 }
 
+/// #444: a RESIZE gesture is meaningless on a maximized or fullscreen window (it has no free edge;
+/// stock shows no resize cursor there). Pure, so the rule is unit-tested; a "move" is never blocked.
+fn resize_blocked(dir: &str, max: bool, full: bool) -> bool {
+    dir != "move" && (max || full)
+}
+
+/// #444: the native backstop of ui/main.js wrzPaint/wfBegin — true (and logged as
+/// `[win_resize] refused`) when `dir` would resize a maximized / fullscreen window.
+fn resize_refused(win: &tauri::Window, dir: &str) -> bool {
+    let (max, full) = (win.is_maximized().unwrap_or(false), win.is_fullscreen().unwrap_or(false));
+    if !resize_blocked(dir, max, full) {
+        return false;
+    }
+    eprintln!("[win_resize] refused dir={dir} max={max} full={full} (#444)");
+    true
+}
+
 /// winedge: give the press to the WM/compositor — a "move", or a resize from the edge/corner
 /// `dir` (the same n/s/e/w names as gesture_rect). Resizes take the SAME path as moves: where
 /// the window cannot position itself (native Wayland, XWayland), our own geometry can only
@@ -9476,14 +10186,20 @@ fn win_drag_start(win: tauri::Window, proto: tauri::State<'_, DragProto>, dir: S
             let honoured = proto.pos.lock().map(|p| p.honoured).unwrap_or(None);
             let p = drag_path_here(drag_path(proto.x11, proto.moveresize, honoured));
             taken = p;
+            // #444: a maximized / fullscreen window is never handed to the WM for a RESIZE
+            // (start_resize_dragging); a move is unchanged. The PATH is still returned as
+            // measured: the page stores it (wfProto), so a refusal must not rewrite it.
+            let refused = p != "none" && resize_refused(&win, &dir);
             // Written by the process that actually asks, for the same reason
             // win_gesture logs: a title census that stops updating looks exactly
             // like a handover that never happened.
-            eprintln!("[win_drag] proto={p} dir={dir} handover={}", p != "none");
+            if !refused {
+                eprintln!("[win_drag] proto={p} dir={dir} handover={}", p != "none");
+            }
             // no `?` inside the timed region on purpose: an early return would
             // jump over the measurement, so the FAILING handover — the slow one
             // worth seeing — would be the one case that emits no span.
-            if p != "none" {
+            if p != "none" && !refused {
                 let r = hand_over(&win, &dir).map(|()| p.to_string());
                 if r.is_ok() {
                     drag_release_guard(&win);
@@ -10000,6 +10716,31 @@ fn theme_init_js(stored: Option<&str>) -> String {
     )
 }
 
+/* t2fix-b links (T2 0910-dev): ui/boot.js (#510) keeps html AND body clear and body clipped on Linux
+   until main.js knows the corners, because a Round window must never paint its 4 corner pixels. Round
+   needs a compositor (main.js wcPaint), and on an X11 screen WITHOUT one that clear start left the
+   editor pane see-through after the class went (old frames stayed in it: links' alias never read). So
+   the page learns at document start whether the screen is composited (gdk_screen_is_composited, the
+   same read as win_state / present_dmabuf_scope); boot.js stays opaque on "0". Unknown (no GDK
+   display, not Linux): no script, boot.js as before. The value is a closed set: "0" | "1". */
+fn comp_init_js(comp: Option<bool>) -> String {
+    match comp {
+        Some(c) => format!("document.documentElement.setAttribute(\"data-oscomp\",\"{}\");", u8::from(c)),
+        None => String::new(),
+    }
+}
+
+/// page_window runs in setup, on the main thread (GDK is main-thread only)
+#[cfg(target_os = "linux")]
+fn screen_composited() -> Option<bool> {
+    use gdk::prelude::*;
+    gdk::Display::default().map(|d| d.default_screen().is_composited())
+}
+#[cfg(not(target_os = "linux"))]
+fn screen_composited() -> Option<bool> {
+    None
+}
+
 /// #220: the window's i18n boot data, run before any page script (ui/i18n.js): the
 /// setting, the env's language, the list, and the English + resolved .ftl sources,
 /// so the first paint is already translated without an IPC round trip.
@@ -10013,8 +10754,12 @@ fn i18n_init_js() -> String {
         "langs": i18n::LANGS.iter().map(|l| [l.0, l.1]).collect::<Vec<_>>(),
         "en": i18n::ftl("en"),
         "ftl": i18n::source(lang),
+        "rtl": i18n::RTL,
     });
-    format!("window.__OS_I18N={v};")
+    // an RTL language is laid out right to left from the first paint (ui/i18n.js keeps
+    // the attribute in step on a live switch); LTR languages get no dir attribute at all
+    let dir = if i18n::is_rtl(lang) { "document.documentElement.setAttribute(\"dir\",\"rtl\");" } else { "" };
+    format!("window.__OS_I18N={v};{dir}")
 }
 
 /// S1: the one origin the window may navigate to. Tauri v2 on Linux serves
@@ -10069,6 +10814,19 @@ fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(spawner::ARG)) {
         std::process::exit(spawner::run(&LiveSpawner));
     }
+    // Agent access (MCP): `opensidian --mcp` (the stdio <-> socket byte relay) and
+    // `opensidian claim PATH` return HERE, before any tauri / GTK / AppKit setup: no
+    // window, no Dock icon, no webview, no migration, no banner (mcp/bridge.rs). Windows:
+    // the release exe is a GUI one (no console), and its standard handles are the pipes the
+    // agent started it with, which is all the relay needs
+    {
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        match argv.get(1).and_then(|a| a.to_str()) {
+            Some("--mcp") => std::process::exit(mcp::bridge::main_mcp(&cfg_value(), &argv[2..])),
+            Some("claim") => std::process::exit(mcp::bridge::main_claim(Path::new(&user_home()), &argv[2..])),
+            _ => {}
+        }
+    }
     // perf-console: state the rule on the console BEFORE anything can breach it.
     // ONE line, printed unconditionally (breach or not), so "unusually long" is a
     // number you can read off the console instead of a promise in a comment. It is
@@ -10082,7 +10840,7 @@ fn main() {
         std::env::remove_var(WV2_ARGS_VAR);
         eprintln!("[webview2] {WV2_ARGS_VAR} asked for a remote debugging port: ignored");
     }
-    // wmclass: Wayland app_id + X11 WM_CLASS instance = dev.koto.opensidian, set
+    // wmclass: Wayland app_id + X11 WM_CLASS instance = com.madewithtea.opensidian, set
     // BEFORE GTK starts, so GNOME groups every window under the launcher; the X11
     // class follows after gtk_init via appid::plugin() (appid.rs).
     appid::apply();
@@ -10092,7 +10850,8 @@ fn main() {
     // RENAME MIGRATION (goal opensidian): old -> new table in migrate.rs —
     //   ~/.rustidian.json -> ~/.opensidian.json,
     //   <vault>/.rustidian-bookmarks -> <vault>/.opensidian-bookmarks (per vault, read_bm_tree),
-    //   ~/.local/share/dev.koto.rustidian -> ~/.local/share/dev.koto.opensidian.
+    //   ~/.local/share/<rustidian id> -> ~/.local/share/<APP_ID>; and (goal app-id) every per-OS
+    //   dir of the pre-0.9.9 app id -> the same dir under APP_ID (migrate::home_rows).
     // New wins; else the old is COPIED (never moved/deleted). BEFORE the first
     // cfg read (the vault list below) and before Landlock closes.
     // ENV VARS are a CLEAN rename — the old names are NOT read. Old -> new:
@@ -10247,6 +11006,7 @@ fn main() {
                 page_window(app.handle(), wc)?;
             }
             spawn_watcher(app.handle().clone());
+            agent_sync(app.handle()); // agent access: serve the socket when it is on (mcp/server.rs)
             #[cfg(feature = "devui")]
             devui::start(app.handle().clone()); // goal devui: no-op without OPENSIDIAN_DEV_UI
             install_term(app.handle().clone()); // tab-dataloss: SIGTERM flushes, bounded
@@ -10425,18 +11185,18 @@ fn main() {
             .map(std::borrow::Cow::Owned)
         })
         .invoke_handler(tauri::generate_handler![
-            list_notes, list_images, canvas_io, canvas_attach, paste_image, audio_token, audio_rec_start, audio_rec_go, audio_rec_log, audio_rec_started, audio_rec_data, audio_rec_stop, read_note, write_note, create_note, render, render_blocks, block_lines, render_view, highlight_blocks, graph, graph_local, graph_view, vault_get, pick_vault,
+            list_notes, list_images, canvas_io, excal_io, excal_net_get, excal_net_set, canvas_attach, paste_image, audio_token, audio_rec_start, audio_rec_go, audio_rec_log, audio_rec_started, audio_rec_data, audio_rec_stop, read_note, write_note, create_note, render, render_blocks, block_lines, render_view, highlight_blocks, graph, graph_local, graph_view, vault_get, pick_vault,
             create_vault, create_vault_dir, open_vault_window, switch_show, switch_ready, boot_reveal, boot_progress, boot_notice, home_dir, pick_folder, list_dirs, list_folders, create_dir, backlinks, search,
-            list_bookmarks, toggle_bookmark, bookmark_rows, bm_group_new, bm_group_rename, bm_title, bm_group_delete, bm_move, bm_add, bm_drag, bm_add_at, bm_add_view, bm_add_view_at, bm_remove, bm_graph_patch, recent_vaults, rename_note, media_rename, media_read, move_note, update_links, delete_note, filehist_opened, qs_files, filehist_files, filehist_versions, filehist_read, filehist_diff, filehist_restore, filehist_clear, link_consent, set_link_consent, strict_line_breaks, set_strict_line_breaks, qs_new_name, readable_line_length, graph_settings, set_graph_settings, tags, tag_counts, props_index, props_mode, props_notes, props_types, set_prop_type, set_props_mode,
+            list_bookmarks, toggle_bookmark, bookmark_rows, bm_group_new, bm_group_rename, bm_title, bm_group_delete, bm_move, bm_add, bm_drag, bm_add_at, bm_add_view, bm_add_view_at, bm_remove, bm_graph_patch, recent_vaults, rename_note, media_rename, media_read, move_note, update_links, move_file, tree_extra_files, delete_note, filehist_opened, qs_files, filehist_files, filehist_versions, filehist_read, filehist_diff, filehist_restore, filehist_clear, link_consent, set_link_consent, strict_line_breaks, set_strict_line_breaks, qs_new_name, readable_line_length, graph_settings, set_graph_settings, tags, tag_counts, props_index, props_mode, props_notes, props_types, set_prop_type, set_props_mode,
             get_sidebar_w, set_sidebar_w, log_spans, graph_renderer_pref, type_probe, nob_probe, psg_probe, vb_probe, smoke_css,
             read_workspace, write_workspace, wsm_list, wsm_get, wsm_op,
             outline, outgoing, backlinks_ctx, unlinked_mentions, link_mention, get_rside_tab, set_rside_tab, vault_id, ls_get, ls_set, get_theme, set_theme,
             snippets_scan, snippets_enabled, snippet_css, set_snippet_enabled,
-            plugins_state, plugins_set, plugins_pin_ack, plugin_io, plugin_vfs, desk_proc_spawn, spawn_allow_list, spawn_allow_revoke, security_get, security_set, security_restart, security_mic_set, security_dev_set, desk_proc_read, desk_proc_write, desk_proc_end, desk_proc_kill,
+            plugins_state, plugins_set, plugins_pin_ack, plugin_io, plugin_vfs, desk_proc_spawn, spawn_allow_list, spawn_allow_revoke, security_get, security_set, security_restart, agent_get, agent_set, agent_token_show, agent_revoke, agent_activity, security_mic_set, security_dev_set, desk_proc_read, desk_proc_write, desk_proc_end, desk_proc_kill,
             desk_net_listen, desk_net_accept, desk_net_close, desk_sock_read, desk_sock_write, desk_sock_end, desk_sock_destroy,
             desk_http_request, desk_shell,
             plugin_store::store_list, plugin_store::store_detail, plugin_store::store_install, plugin_store::store_uninstall,
-            updates::update_check,
+            updates::update_check, updates::update_auto, updates::update_dismiss, updates::update_auto_get, updates::update_auto_set,
             themes_scan, theme_css, get_css_theme, set_css_theme, theme_seed_report, vault_css_watch,
             get_quickfont, set_quickfont, get_fonts, set_font, font_families,
             get_hotkeys, set_hotkeys, open_external, save_debounce_ms, attach_files, attach_typed, clip::clip_text, clip::clip_has_text, clip::clip_set_text, mdtable::table_op,
@@ -10473,6 +11233,9 @@ fn main() {
             // history captures still deferred by the snapshot interval are stored now, after
             // the UI's last writes, instead of dying with the process.
             if let tauri::RunEvent::Exit = &_ev {
+                if let Some(rt) = mcp::server::RUNTIME.get() {
+                    rt.flush_state(); // an agent state save paced for later is written now
+                }
                 let n = FILEHIST.flush();
                 if n > 0 {
                     eprintln!("[history] exit: {n} deferred capture(s) stored");
@@ -10572,6 +11335,18 @@ mod tests {
         assert!(cmds.iter().any(|l| l.contains("fn spawn_allow_list(")) && cmds.iter().any(|l| l.contains("fn spawn_allow_revoke(")));
         let reg = &src[src.find("generate_handler![").unwrap()..];
         assert!(reg.contains("spawn_allow_list, spawn_allow_revoke"), "the Settings commands are not registered");
+    }
+
+    /// dev-red3: a rebuilt Allowed programs card shows the last list at once (no empty card
+    /// whose census still claims [cpa:] grants without a [cpar:] Revoke), then the fresh answer
+    #[test]
+    fn allowed_programs_rebuild_shows_the_last_answer_at_once() {
+        let js = include_str!("../../ui/plugins/settings.js");
+        let f = &js[js.find("function buildAllowed(").expect("buildAllowed")..];
+        let f = &f[..f.find("async function revokeAllowed(").expect("revokeAllowed")];
+        let (cached, fresh) = (f.find("if (saLast) paint(saLast, true);").expect("cached paint"), f.find("inv(\"spawn_allow_list\")").expect("list call"));
+        assert!(cached < fresh, "the cached paint must come before the list call");
+        assert!(f.contains("if (!cached) { saLast = r; saSeq++; }"), "only a fresh answer is remembered and counted");
     }
 
     // tab-dataloss: the slow-write hook is inert unless set to a sane value
@@ -10743,6 +11518,33 @@ mod tests {
         assert_eq!(reading_block_lines("%%hidden%%\n# Visible\n"), vec![2]);
         assert_eq!(reading_block_lines("a\n\n%%x\ny%%\n\nb\n"), vec![1, 6]);
         assert!(!render_with("%%hidden%%\n# Visible\n", &[], &[], true).contains("<p>"));
+    }
+
+    /// #533 (CommonMark 0.31.2 4.1 / 4.3, stock 1.13.7 black-box): only a "---" block on LINE 1 is
+    /// frontmatter. A "---" pair later in the note is a thematic break + a setext H2 + ..., not a hidden
+    /// metadata block; a "..." closer and an empty block still hide; an unclosed top "---" is a break.
+    #[test]
+    fn reading_view_metadata_only_at_line_one() {
+        let r = |s: &str| render_with_br(s, &[], &[], true, false);
+        let later = r("C:f05\n\n---\na: 1\n---\n\nafter\n");
+        assert!(later.contains("<hr"), "later pair lost its break: {later}");
+        assert!(later.contains(">a: 1</h2>"), "later pair lost its setext H2: {later}");
+        assert!(later.contains("after"), "{later}");
+        assert_eq!(block_lines_of("C:f05\n\n---\na: 1\n---\n\nafter\n"), vec![1, 3, 4, 7]);
+        // line-1 frontmatter: nothing rendered, later lines keep their numbers
+        for fm in ["---\na: 1\n---\nbody\n", "---\na: 1\n...\nbody\n", "---\n---\nbody\n", "---  \r\na: 1\r\n---\r\nbody\r\n"] {
+            let h = r(fm);
+            assert!(!h.contains("<hr") && !h.contains("a: 1") && h.contains("<p>body</p>"), "{fm:?} -> {h}");
+            assert_eq!(block_lines_of(fm), vec![fm.lines().position(|l| l == "body").unwrap() as u32 + 1], "{fm:?}");
+        }
+        let last = r("---\na: 1\n---");
+        assert!(!last.contains("a: 1") && !last.contains("<hr"), "a closer on the last line without a newline: {last}");
+        // unclosed top "---": a thematic break, the text stays
+        let open = r("---\n\nbody\n");
+        assert!(open.contains("<hr") && open.contains("<p>body</p>"), "{open}");
+        // a setext heading and a plain break elsewhere are unchanged
+        assert!(r("Title\n---\n").contains(">Title</h2>"));
+        assert_eq!(r("a\n\n---\n\nb\n").matches("<hr").count(), 1);
     }
 
     #[test]
@@ -12080,6 +12882,21 @@ mod tests {
         }
     }
 
+    /// t2fix-b links: the compositor flag is a closed set on <html>, no script when unknown, and it is
+    /// added at creation (before build), so it is there before ui/boot.js reads it
+    #[test]
+    fn comp_init_js_marks_html_before_boot_js() {
+        assert_eq!(comp_init_js(Some(false)), "document.documentElement.setAttribute(\"data-oscomp\",\"0\");");
+        assert_eq!(comp_init_js(Some(true)), "document.documentElement.setAttribute(\"data-oscomp\",\"1\");");
+        assert_eq!(comp_init_js(None), "");
+        let src = include_str!("main.rs");
+        let a = src.find("fn page_window(").expect("page_window");
+        let pw = &src[a..a + src[a..].find("\n}\n").expect("end")];
+        let init = pw.find(concat!("comp_init_js(screen_", "composited())")).expect("no compositor init script at creation");
+        assert!(init < pw.find(".build()?").expect("build"), "the compositor init script is added after the window is built");
+        assert!(include_str!("../../ui/boot.js").contains("de.getAttribute(\"data-oscomp\") !== \"0\""), "boot.js does not read it");
+    }
+
     /// #281 negative: junk / hostile stored values never reach the script text (closed set)
     #[test]
     fn theme_init_js_ignores_non_mode_values() {
@@ -12132,6 +12949,10 @@ mod tests {
         assert!(src.contains(concat!("boot_reveal, boot_", "progress, ")), "boot_progress is not registered");
         let pw = &src[src.find(concat!(".on_page_", "load(|w, p| {")).expect("on_page_load")..];
         assert!(pw[..200].contains("BOOT_GATE.progress();"), "a page load is not a boot step");
+        // goal ftree-fast: an armed boot window is mapped when its page starts loading (once)
+        let st = &pw[pw.find("PageLoadEvent::Started").expect("Started")..];
+        let st = &st[..st.find("audiorec::page_started(").expect("page_started")];
+        assert!(st.contains("BOOT_GATE.armed()") && st.contains(concat!("reveal::ready(&BOOT_", "GATE, |why| boot_show(&app, why))")), "the boot window is not shown at page start");
         let ui = include_str!("../../ui/main.js");
         assert!(ui.contains(concat!("invoke(\"boot_", "progress\").catch(")), "the UI never reports progress (unawaited)");
         let ev = &ui[ui.find("async function enterVault()").expect("enterVault")..];
@@ -12173,6 +12994,28 @@ mod tests {
         for r in ["html.os-wcomp, html.os-wcomp body { background: transparent }", "html.os-wcomp body { clip-path: inset(0 round var(--os-wr, 0px)); will-change: opacity }", ":root { --os-win-radius: 8px }", "html.os-wround { --os-wr: var(--os-win-radius) }"] {
             assert!(css.contains(r), "style.css lacks {r}");
         }
+    }
+
+    /// #538 Cursor style: get_fonts carries the setting, set_font routes kind "caret" to the validating
+    /// setter, the row has its live control, the vault's choice is applied on entry, every editor view
+    /// carries the cursor-layer compartment (refreshed by each fresh state), the native caret is hidden
+    /// only on a view that draws one, and the census publishes [cst:]
+    #[test]
+    fn caret_style_is_wired_end_to_end() {
+        let src = include_str!("main.rs");
+        let gf = &src[src.find("fn get_fonts(v: State<Vault>)").expect("get_fonts")..];
+        assert!(gf[..gf.find("\n}\n").unwrap()].contains("m.insert(\"caret\".into(), themefs::caret_style(&root).to_string());"), "get_fonts does not carry the cursor style");
+        let sf = &src[src.find("fn set_font(v: State<Vault>").expect("set_font")..];
+        assert!(sf[..sf.find("\n}\n").unwrap()].contains("if kind == \"caret\" {\n        return themefs::set_caret_style(&root, &value);"), "set_font does not route kind caret");
+        let js = include_str!("../../ui/main.js");
+        assert!(js.contains("if (r.key === \"opensidianCaretStyle\") return csCtl();"), "the row has no live control");
+        assert!(js.contains("inv(\"set_font\", { kind: \"caret\", value: String(n) })"), "a pick is not written");
+        assert!(js.contains("csLoad(cst);"), "the vault's choice is not loaded on entry");
+        let ed = include_str!("../../ui/editor.js");
+        assert!(ed.contains("v._csI = v._ext.length; v._ext.push(Ed.csMountExt());"), "editor views do not carry the cursor-style compartment");
+        assert_eq!(ed.matches("if (v._csI != null) v._ext[v._csI] = Ed.csMountExt();").count() + include_str!("../../ui/editsync.js").matches("if (v._csI != null) v._ext[v._csI] = Ed.csMountExt();").count(), 2, "a fresh state (Ed.setText / EdSync.fresh) drops the current cursor style");
+        assert!(include_str!("../../ui/census.js").contains("CENSUS.push(() => csTok());"), "no [cst:] census");
+        assert!(include_str!("../../ui/style.css").contains(".cm-editor.os-cst .cm-scroller .cm-content.cm-content { caret-color: transparent }"), "the native caret is not hidden under a drawn style");
     }
 
     /// #281: style.css paints the light palette in the BOOT state (html data-theme=light, no
@@ -14409,6 +15252,62 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
+    /// pf-save: write_note's stamp precondition. The stamp it returns is accepted back
+    /// while the disk is untouched; ANY other writer (an in-place edit, an atomic
+    /// replace, a delete) makes it refuse with STALE and leave the disk as it is.
+    #[test]
+    fn write_note_expect_refuses_a_disk_it_did_not_write() {
+        let root = tmp_vault("pfsave-stamp");
+        fs::write(root.join("S.md"), "base").unwrap();
+        let mut ix = Index::build(&root);
+        let s1 = write_note_expect(&root, &mut ix, "S", "one", None).unwrap();
+        assert!(!s1.is_empty());
+        let s2 = write_note_expect(&root, &mut ix, "S", "two", Some(&s1)).unwrap();
+        assert_eq!(fs::read_to_string(root.join("S.md")).unwrap(), "two");
+        assert_ne!(s1, s2, "an atomic replace is a new stamp");
+        assert_eq!(write_note_expect(&root, &mut ix, "S", "x", Some(&s1)).unwrap_err(), STALE);
+        // external in-place append, same inode
+        use std::io::Write as _;
+        std::fs::OpenOptions::new().append(true).open(root.join("S.md")).unwrap().write_all(b"\next").unwrap();
+        assert_eq!(write_note_expect(&root, &mut ix, "S", "three", Some(&s2)).unwrap_err(), STALE);
+        assert_eq!(fs::read_to_string(root.join("S.md")).unwrap(), "two\next", "a refused save writes nothing");
+        assert_eq!(ix.content("S"), Some("two"), "and leaves the index alone");
+        let s3 = write_note_expect(&root, &mut ix, "S", "three", None).unwrap();
+        fs::remove_file(root.join("S.md")).unwrap();
+        assert_eq!(write_note_expect(&root, &mut ix, "S", "four", Some(&s3)).unwrap_err(), STALE);
+        assert!(!root.join("S.md").exists(), "a deleted note is not resurrected by the fast path");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// as-encode (#474): the save result carries the UTF-8 size of what landed on disk, so the UI's
+    /// census [svq:n,bytes] needs no whole-note TextEncoder pass per save. Same number the UI used to
+    /// compute (TextEncoder = UTF-8 = the file's size), for empty / multibyte+emoji / CRLF / 5k / 50k.
+    #[test]
+    fn write_res_bytes_is_the_utf8_size_on_disk() {
+        let root = tmp_vault("asenc-bytes");
+        let mut ix = Index::build(&root);
+        let big = |n: usize| (0..n).map(|i| format!("line {i} lorem ipsum dolor ü 🙂\n")).collect::<String>();
+        let cases: Vec<(&str, String)> = vec![
+            ("empty", String::new()),
+            ("emoji", "héllo wörld 🙂 👨‍👩‍👧 日本語 \u{200b}x\n".to_string()),
+            ("crlf", "a\r\nb  c\r\n\r\nd".to_string()),
+            ("n5k", big(5_000)),
+            ("n50k", big(50_000)),
+        ];
+        for (name, c) in &cases {
+            let stamp = write_note_expect(&root, &mut ix, name, c, None).unwrap();
+            let r = write_res(stamp.clone(), c);
+            let disk = fs::metadata(root.join(format!("{name}.md"))).unwrap().len() as usize;
+            assert_eq!(r.bytes, disk, "{name}: bytes == file size on disk");
+            assert_eq!(r.bytes, fs::read(root.join(format!("{name}.md"))).unwrap().len(), "{name}");
+            assert_eq!(serde_json::to_value(&r).unwrap(), serde_json::json!({"stamp": stamp, "bytes": disk}), "{name}: IPC shape");
+        }
+        // a multibyte note: UTF-8 bytes, not UTF-16 units (what String.length would have said)
+        let e = &cases[1].1;
+        assert!(write_res(String::new(), e).bytes > e.encode_utf16().count());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// audit #2/#4 at the command core: save + new note never follow a planted
     /// temp symlink or a symlinked parent
     #[cfg(unix)]
@@ -15505,7 +16404,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vaultarg_resolve_rules() {
-        let root = tmp_vault("vaultarg");
+        let mut root = tmp_vault("vaultarg");
+        // a $TMPDIR under a dot directory (e.g. ~/.tmp) is itself not allowed as a vault (S4):
+        // the rules under test need an allowed parent, so fall back to /tmp there
+        if !picker_allows(&fs::canonicalize(&root).unwrap()) {
+            let _ = fs::remove_dir_all(&root);
+            root = PathBuf::from("/tmp").join(format!("opensidian-vaultarg-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+        }
         let sp = root.join("my vault ünï 🗒");
         fs::create_dir_all(&sp).unwrap();
         let canon = fs::canonicalize(&sp).unwrap();
@@ -16750,6 +17657,20 @@ mod tests {
     }
 
     // ---------- R33 frameless window ----------
+    /// #444: maximized / fullscreen refuse every RESIZE direction, never a move; a
+    /// restored window refuses nothing.
+    #[test]
+    fn a_maximized_or_fullscreen_window_refuses_resize_not_move() {
+        for d in ["n", "s", "e", "w", "ne", "nw", "se", "sw"] {
+            assert!(resize_blocked(d, true, false), "maximized must refuse {d}");
+            assert!(resize_blocked(d, false, true), "fullscreen must refuse {d}");
+            assert!(!resize_blocked(d, false, false), "restored must allow {d}");
+        }
+        for (m, f) in [(true, false), (false, true), (true, true), (false, false)] {
+            assert!(!resize_blocked("move", m, f), "a move is never refused (max={m} full={f})");
+        }
+    }
+
     /// The gesture math is the whole resize/move behaviour, and it is pure:
     /// anchor rect + cursor delta -> new outer rect. Every edge and corner is
     /// here because "resizable from every edge and corner" is the acceptance
@@ -17421,7 +18342,7 @@ mod vaultbleed_tests {
         let v = vault_at(&a);
         let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         try_switch_once_at(&v, "write_note:pre_lock", &b, &log);
-        write_note_inner(&v, "onlyA-note", "typed in A #onlyA\n").unwrap();
+        write_note_inner(&v, "onlyA-note", "typed in A #onlyA\n", None).unwrap();
         clear_hook();
         assert_eq!(log.borrow().len(), 1, "hook fired");
         assert!(log.borrow()[0].is_err(), "write_note's switch window re-rooted the process");
@@ -17429,6 +18350,156 @@ mod vaultbleed_tests {
         assert_eq!(fs::read_to_string(a.join("onlyA-note.md")).unwrap(), "typed in A #onlyA\n");
         assert!(!b.join("onlyA-note.md").exists(), "write_note wrote A's note into B on disk");
         let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&b));
+    }
+}
+
+/// as-unlinked (#474): the autosave (write_note) must never wait for the Backlinks
+/// pane's unlinked-mentions scan. Deterministic, no timing: the scan is HELD at its
+/// start (vault_hook "unlinked_mentions:scan") while another thread saves a note.
+#[cfg(test)]
+mod as_unlinked_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::{mpsc, Arc};
+
+    fn vault(tag: &str, files: &[(&str, &str)]) -> (PathBuf, Arc<Vault>) {
+        let root = std::env::temp_dir().join(format!("opensidian-asu-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for (n, c) in files {
+            fs::write(root.join(format!("{n}.md")), c).unwrap();
+        }
+        let v = Arc::new(Vault { root: OnceLock::new(), index: Arc::new(Mutex::new(Index::default())), lock: OnceLock::new(), seed: Arc::new(Mutex::new(None)) });
+        bind_vault(&v, &root).unwrap();
+        (root, v)
+    }
+
+    type Seen = Rc<RefCell<Option<(bool, Result<bool, mpsc::RecvTimeoutError>, std::thread::JoinHandle<()>)>>>;
+
+    #[test]
+    fn as_unlinked_write_note_does_not_wait_for_unlinked_scan() {
+        let (root, v) = vault("wn", &[("Target", "# Target\n"), ("A", "mentions Target here\n"), ("W", "old\n")]);
+        let w0 = UNLINKED_WAITS.load(SeqCst);
+        let seen: Seen = Rc::new(RefCell::new(None));
+        let (v2, seen2, mut fired) = (v.clone(), seen.clone(), false);
+        VAULT_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |p| {
+                if p != "unlinked_mentions:scan" || fired {
+                    return;
+                }
+                fired = true;
+                // the scan is in flight (held right here): does it hold the index lock?
+                let holds = UNLINKED_HOLD.load(SeqCst);
+                let (tx, rx) = mpsc::channel();
+                let v3 = v2.clone();
+                let h = std::thread::spawn(move || {
+                    let r = write_note_inner(&v3, "W", "saved during the scan\n", None);
+                    let _ = tx.send(r.is_ok());
+                });
+                // a save that needs the lock the scan holds can never finish while the
+                // scan is held, however long we wait; a lock-free scan lets it through
+                let done = rx.recv_timeout(std::time::Duration::from_secs(20));
+                *seen2.borrow_mut() = Some((holds, done, h));
+            }));
+        });
+        let out = unlinked_mentions_inner(&v, "Target");
+        VAULT_HOOK.with(|h| *h.borrow_mut() = None);
+        let (holds, done, h) = seen.borrow_mut().take().expect("the scan reached its hook");
+        h.join().unwrap(); // the scan is over: a blocked save finishes now, nothing leaks
+        let waits = UNLINKED_WAITS.load(SeqCst) - w0;
+        eprintln!("[as-unlinked] scan held the index lock: {holds}; write_note during the scan: {done:?}; write_note lock waits behind the scan: {waits}");
+        assert_eq!(out.len(), 1, "the held scan still answers");
+        assert_eq!((out[0].note.as_str(), out[0].line, out[0].col, out[0].len), ("A", 0, 9, 6));
+        assert_eq!(fs::read_to_string(root.join("W.md")).unwrap(), "saved during the scan\n");
+        assert!(!holds, "the unlinked-mentions scan holds the index lock");
+        assert_eq!(done, Ok(true), "write_note did not complete while an unlinked-mentions scan was in flight");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /* the answer must not change: a matrix of vaults (case, aliases, already-linked,
+       code blocks, word edges, nested/unicode/punctuated names, leading space, long
+       lines, CRLF, three vault sizes) through the command path. ASU_DUMP=<file>
+       writes every answer as JSON lines, so the dump of the develop shape and the
+       dump of the fix can be diffed byte for byte; the FNV digest is printed. */
+    const ASU_NAMES: &[&str] = &["Target", "sub/Deep Note", "Ünïcode Straße", "C++", "a", "Aliased"];
+    const ASU_FRAGS: &[&str] = &[
+        "Target at the start",
+        "lower target, UPPER TARGET, mixed tArGeT",
+        "already [[Target]] linked, then Target plain",
+        "[[Target|shown]] alias link and [[Target#H]] heading link",
+        "```\nTarget inside a fence\n```",
+        "inline `Target` code span and Target after",
+        "Targets preTarget Target_x target.",
+        "    indented Target line",
+        "see deep note and [[Deep Note]] and [[sub/Deep Note]] and DEEP NOTE",
+        "Ünïcode Straße once, ünïcode strasse never, ÜNÏCODE STRASSE?",
+        "émoji 🦀 before Target and Ünïcode Straße",
+        "C++ and c++ and [[C++]] and C+++",
+        "a b a. (a) [[a]] aa",
+        "TG is the alias of Aliased, aliased and [[TG]]",
+        "---\naliases: [TG]\ntags: [x]\n---\nfront Aliased",
+        "# Target heading\n## sub/Deep Note",
+        "",
+    ];
+
+    fn asu_long() -> String {
+        format!("{} Target {} target", "x".repeat(230), "é".repeat(40))
+    }
+
+    /// deterministic vault of n notes: each note = 1..6 fragments picked by an LCG
+    fn asu_files(n: usize) -> Vec<(String, String)> {
+        let mut s: u64 = 0x9e37_79b9_7f4a_7c15 ^ n as u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as usize
+        };
+        let mut files: Vec<(String, String)> = ASU_NAMES.iter().filter(|t| **t != "Aliased").map(|t| (t.to_string(), format!("# {t}\n"))).collect();
+        files.push(("Aliased".into(), "---\naliases: [TG]\n---\nbody\n".into()));
+        for i in 0..n {
+            let k = 1 + next() % 6;
+            let mut c = String::new();
+            for _ in 0..k {
+                let f = next() % (ASU_FRAGS.len() + 1);
+                c.push_str(if f == ASU_FRAGS.len() { asu_long() } else { ASU_FRAGS[f].to_string() }.as_str());
+                c.push_str(if next() % 5 == 0 { "\r\n" } else { "\n" });
+            }
+            files.push((format!("n/{i:05}"), c));
+        }
+        files
+    }
+
+    #[test]
+    fn as_unlinked_matrix_answer_unchanged() {
+        let mut dump = String::new();
+        for n in [1usize, 60, 1500] {
+            let files = asu_files(n);
+            let root = std::env::temp_dir().join(format!("opensidian-asu-mx{n}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            for (name, c) in &files {
+                let p = root.join(format!("{name}.md"));
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, c).unwrap();
+            }
+            let v = Vault { root: OnceLock::new(), index: Arc::new(Mutex::new(Index::default())), lock: OnceLock::new(), seed: Arc::new(Mutex::new(None)) };
+            bind_vault(&v, &root).unwrap();
+            let mut total = 0;
+            for name in ASU_NAMES.iter().chain(["n/00000", "TG", "nope"].iter()) {
+                let got = unlinked_mentions_inner(&v, name);
+                let want = unlinked_in(&v.index.lock().unwrap(), name);
+                assert_eq!(serde_json::to_string(&got).unwrap(), serde_json::to_string(&want).unwrap(), "n={n} name={name}");
+                total += got.len();
+                dump.push_str(&format!("{n}\t{name}\t{}\n", serde_json::to_string(&got).unwrap()));
+            }
+            assert!(total > 0, "n={n}: the matrix finds mentions");
+            let _ = fs::remove_dir_all(&root);
+        }
+        let fnv = dump.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        eprintln!("[as-unlinked] matrix dump {} bytes, {} lines, fnv64 {fnv:016x}", dump.len(), dump.lines().count());
+        if let Ok(p) = std::env::var("ASU_DUMP") {
+            fs::write(p, &dump).unwrap();
+        }
     }
 }
 
@@ -18119,5 +19190,26 @@ mod read250_tests {
         for (i, (f, needle, why)) in allowed.iter().enumerate() {
             assert!(used[i] > 0, "stale allow-list entry {f}: {needle:?} ({why})");
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_recovery_tests {
+    use super::*;
+
+    /// Settings › Agent access learns whether File recovery is on for this vault (agent
+    /// edits are refused while it is off; the page says so next to the Edit mode)
+    #[test]
+    fn agent_settings_say_whether_file_recovery_is_on_for_the_vault() {
+        let d = std::env::temp_dir().join(format!("agentfr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".obsidian")).unwrap();
+        let key = mcp::cfg::Key::of(&d);
+        assert_eq!(agent_report(&key, &d)["fileRecovery"], serde_json::json!(true), "on by default");
+        std::fs::write(d.join(settings::CORE_REL), r#"{"file-recovery":false}"#).unwrap();
+        assert_eq!(agent_report(&key, &d)["fileRecovery"], serde_json::json!(false));
+        std::fs::write(d.join(settings::CORE_REL), r#"{"file-recovery":true}"#).unwrap();
+        assert_eq!(agent_report(&key, &d)["fileRecovery"], serde_json::json!(true));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

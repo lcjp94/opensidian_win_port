@@ -97,7 +97,7 @@ pub fn write_roots(home: &Path, vault: &Path) -> Vec<PathBuf> {
     let mut rw: Vec<PathBuf> = ["/tmp", "/dev", "/run", "/var/tmp"].iter().map(PathBuf::from).collect();
     rw.extend([
         home.join(".cache"),
-        home.join(".local/share/dev.koto.opensidian"),
+        home.join(".local/share/com.madewithtea.opensidian"),
         vault.to_path_buf(),
     ]);
     rw
@@ -458,7 +458,7 @@ pub fn enforce(vault: &Path) -> Result<RulesetStatus, Box<dyn std::error::Error>
         Some(p) => p,
         None => return Ok(RulesetStatus::NotEnforced),
     };
-    for d in [home.join(".cache"), home.join(".local/share/dev.koto.opensidian")] {
+    for d in [home.join(".cache"), home.join(".local/share/com.madewithtea.opensidian")] {
         let _ = std::fs::create_dir_all(d);
     }
     let mut created = Ruleset::default()
@@ -618,7 +618,7 @@ mod tests {
         let allowed: Vec<PathBuf> = ["/tmp", "/dev", "/run", "/var/tmp"]
             .iter()
             .map(PathBuf::from)
-            .chain([home.join(".cache"), home.join(".local/share/dev.koto.opensidian"), vault.to_path_buf()])
+            .chain([home.join(".cache"), home.join(".local/share/com.madewithtea.opensidian"), vault.to_path_buf()])
             .collect();
         assert_eq!(w, allowed, "the writable set grew or shrank — say so in features.md before changing it");
         // no writable root may CONTAIN the home dir, the vault's parent or /
@@ -738,6 +738,12 @@ mod tests {
         }
         fn read_cfg(&self) -> serde_json::Value {
             crate::cfgstore::read_value_in(&self.locks, &self.cfg)
+        }
+        fn upd_state(&self, ops: &[crate::cfgstore::Op]) -> Result<(), String> {
+            crate::cfgstore::update_state_in(&self.locks, &self.cfg.with_file_name(crate::updates::STATE_FILE), ops).map(|_| ())
+        }
+        fn read_upd_state(&self) -> serde_json::Value {
+            crate::cfgstore::read_value_in(&self.locks, &self.cfg.with_file_name(crate::updates::STATE_FILE))
         }
         fn list_dirs(&self, path: &str) -> Vec<String> {
             let mut v: Vec<String> = fs::read_dir(path).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
@@ -1049,14 +1055,14 @@ mod tests {
         assert!(rb.find("refused_dialog(&body)").unwrap() < rb.find("std::process::exit(REFUSED_EXIT)").unwrap(), "exit after the dialog, always");
     }
 
-    /// Settings › Security shows the state Rust reports, in all six locales: every secsb-* key is
+    /// Settings › Security shows the state Rust reports, in every shipped locale: every secsb-* key is
     /// in every locale file, the English text is the page's fallback, and the page knows exactly
     /// the three states state_of() can answer
     #[test]
     fn ll293_settings_row_strings_in_every_locale_and_the_page_reads_rust() {
         let keys = ["secsb-section", "secsb-label", "secsb-enforced", "secsb-not-enforced", "secsb-off", "secsb-desc-enforced", "secsb-desc-not-enforced", "secsb-desc-off"];
         let ui = include_str!("../../ui/security.js");
-        for lang in ["en", "zh-CN", "ko", "ru", "es", "ja"] {
+        for lang in crate::i18n::LANGS.iter().map(|l| l.0) {
             let src = crate::i18n::ftl(lang).unwrap_or_else(|| panic!("{lang}"));
             for k in keys {
                 let line = src.lines().find(|l| l.starts_with(&format!("{k} = "))).unwrap_or_else(|| panic!("{lang} lacks {k}"));
