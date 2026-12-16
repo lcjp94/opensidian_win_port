@@ -1,6 +1,20 @@
 # Plan : l'accès pour agents (MCP) sous Windows
 
-Rédigé le 2026-12-16 sur `develop` 22c25ba8 (future 0.9.9). Rien n'est écrit ni proposé à l'amont pour l'instant.
+Rédigé le 2026-12-16 sur `develop` 22c25ba8 (future 0.9.9).
+
+## 0. Fait le 2026-12-16 : branche `contrib/win-mcp` (locale, rien de poussé chez l'amont ni sur le fork)
+
+Commits 862fff8c (le transport) et 3a550b0e (le chemin du coffre sans `\\?\` dans les questions). Le découpage en PR 1-4 du §5 a été fait en une seule branche : le transport seul ne servait à rien sans le branchement, et le diff reste petit (server.rs et bridge.rs changent de quelques lignes).
+
+- `mcp/pipe_win.rs` (neuf) : `Stream` et `Listener` aux méthodes de `UnixStream` / `UnixListener` ; E/S « overlapped » (délais, `shutdown` qui débloque une lecture d'un autre fil). Nom : `\\.\pipe\opensidian-<SID>\mcp[-<coffre>].sock`. DACL du seul SID de l'utilisateur, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, SID du client contrôlé à chaque connexion, SID du serveur contrôlé par le pont et `claim`, niveau `SecurityIdentification`.
+- `mcp/sock.rs` : un module `imp` Windows aux mêmes fonctions que l'Unix ; `exists`, `list`, `unlink`, `create_private` communs (ouvrir le chemin d'un tube, même pour ses métadonnées, est une connexion).
+- Réutilisé, pas copié : `Sddl` et `sid_string` de `vaultfs/windows.rs`, `plain` de `desk_proc/windows.rs`. Aucune crate ni fonctionnalité `windows-sys` ajoutée (déclarations `extern` comme dans `vaultfs` et `desk_proc`).
+- Windows reprend le code macOS pour la question d'un appel refusé (2 boutons) et la marque « Agent connected » du titre. La page propose « Windows » et nomme l'exe par son chemin.
+- Tests sous Windows : 1027 verts, 0 échec (967 sur `develop`) : les tests du serveur tournent maintenant aussi sous Windows, plus 9 tests du tube et 4 du pont. Linux : CI de contrôle (voir README).
+- Vérifié dans l'app (version release, coffre de test) : activation par la fenêtre native, tubes servis, question de connexion avec « Started by: claude.exe », session MCP par le pont (initialize, tools/list, note_read), puis **Claude Code** (`claude -p --mcp-config`) lit une note par `mcp__opensidian__note_read`. Les sorties de la version GUI (stdout, stderr, code de retour) passent.
+- Différences assumées : un tube n'a pas de demi-fermeture, donc à la fin de stdin le pont ferme la session (un client MCP ferme stdin pour arrêter le serveur) ; une connexion TCP refusée faute de place peut arriver au client comme une remise à zéro au lieu d'un 503 (Windows jette ce que le pair n'a pas lu).
+- Non vérifié : les écritures d'agent en mode Edit, le TCP avec un vrai client, le crochet `claim` de Claude Code (il demande `jq` et un shell POSIX), Codex et Gemini CLI.
+- Vu en passant (pas de cette branche) : les fenêtres de consentement citent les chemins sous forme Debug, donc `C:\\cargo-target\\…` avec les `\` doublés, sous Windows dans toutes les questions.
 
 ## 1. Où on en est
 
