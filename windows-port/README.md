@@ -25,6 +25,8 @@ Base : `develop` de l'amont (`jpzk/opensidian`), où le portage Windows est fusi
 - 2026-12-15 : `develop` 22c25ba8 (future 0.9.9) testé sous Windows : 967 tests verts, exFAT compris ; vérification des mises à jour au démarrage et langues OK. L'accès pour agents (MCP) n'est compilé que pour Unix : la page n'apparaît pas sous Windows. Plan de portage : `MCP-WINDOWS.md`.
 - 2026-12-16 : accès pour agents écrit pour Windows (tube nommé), branche `contrib/win-mcp`, ouverte comme [#558](https://github.com/jpzk/opensidian/pull/558) : 1027 tests verts sous Windows ; Claude Code lit une note du coffre de test par le pont `opensidian.exe --mcp`. Détail, limites et non vérifié : `MCP-WINDOWS.md` §0.
 - 2026-12-16 : #558 fusionnée dans `windows`, qui reçoit du même coup `develop` 22c25ba8 (63 commits, sans conflit). `windows` compilé et testé sous Windows : 1027 tests verts, 0 échec. `windows` ne contient aucune autre PR ouverte (#263, #359, #360, #361, #371, #557 ne sont que dans `local/win-dev`).
+- 2026-12-16 : **#557 et #558 fusionnées par jpzk dans `develop`** (`7afbafc7`, `7d412a48`), sans changement de code. L'accès pour agents existe donc sous Windows chez l'amont.
+- 2026-12-17 : `develop` 0755cdd4 fusionné dans `windows` (20 commits, dont #595 : interrupteur MCP par coffre, plus d'interrupteur général). Deux conflits dans nos tests Windows du pont (`bridge.rs`, `server.rs`), déjà adaptés par l'amont : sa version gardée ; le code de `windows` est alors identique à `develop`. Un test neuf de #591 échouait sous Windows (`intro_drop_takes_one_folder_only` attendait la forme `\\?\` de `canonicalize` ; le code rend à raison la forme courante) : corrigé dans `contrib/win-intro-drop-test` (`b560a00b`, non poussée), fusionnée dans `windows`. Windows : 1057 tests verts, 0 échec. CI Linux non lancée pour ce correctif (test seulement ; sous Unix `shown_vault_path` ne change rien).
 
 Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/zero`, des tubes nommés ou jouent sur les droits Unix (`read250_tests` et quelques autres) sont réservés à Unix. Le renforcement #250 n'a pas encore de test Windows à lui.
 
@@ -38,8 +40,6 @@ Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/ze
 | [jpzk/opensidian#360](https://github.com/jpzk/opensidian/pull/360) | canevas : glisser sur le fond déplace la vue, Maj+glisser sélectionne | ouverte |
 | [jpzk/opensidian#361](https://github.com/jpzk/opensidian/pull/361) | `workspace.json` n'est plus réécrit à l'ouverture d'un coffre (attente de 17 s mesurée sous Windows) | à jour sur `develop` (2026-12-08, garde la « boot hold » R28.7 de l'amont + `wsUnchanged`) ; fusionnable |
 | [jpzk/opensidian#371](https://github.com/jpzk/opensidian/pull/371) | plugins : la fenêtre d'Omnisearch (`.prompt` sans `.modal`) a un fond et ne se ferme plus au clic | ouverte |
-| [jpzk/opensidian#557](https://github.com/jpzk/opensidian/pull/557) | File recovery sous Windows : le dossier vient du profil (`vaultlock::win_profile`), plus de `HOME` (prérequis du MCP, voir `MCP-WINDOWS.md`) | ouverte le 2026-12-16 |
-| [jpzk/opensidian#558](https://github.com/jpzk/opensidian/pull/558) | Accès pour agents (MCP) sous Windows : un tube nommé à la place du socket Unix (voir `MCP-WINDOWS.md` §0) ; les écritures d'agent demandent aussi #557 | ouverte le 2026-12-16 |
 
 Quand une PR est fusionnée chez Morglaf ou l'amont, la retirer de ce tableau. Morglaf/opensidian#1 à #12 sont fusionnées (2026-11-28) ; #13 (icône) est fermée.
 

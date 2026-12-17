@@ -4,6 +4,8 @@ Rédigé le 2026-12-16 sur `develop` 22c25ba8 (future 0.9.9).
 
 ## 0. Fait le 2026-12-16 : branche `contrib/win-mcp`, [jpzk/opensidian#558](https://github.com/jpzk/opensidian/pull/558)
 
+**Fusionnée dans `develop` le 2026-12-16** (`7d412a48`, sans changement de code ; #557 aussi, `7afbafc7`). Depuis, #595 (2026-12-17) remplace l'interrupteur général par un interrupteur par coffre (« MCP for this vault ») ; l'amont a adapté nos tests Windows du pont.
+
 Commits 862fff8c (le transport) et 3a550b0e (le chemin du coffre sans `\\?\` dans les questions). Le découpage en PR 1-4 du §5 a été fait en une seule branche : le transport seul ne servait à rien sans le branchement, et le diff reste petit (server.rs et bridge.rs changent de quelques lignes).
 
 - `mcp/pipe_win.rs` (neuf) : `Stream` et `Listener` aux méthodes de `UnixStream` / `UnixListener` ; E/S « overlapped » (délais, `shutdown` qui débloque une lecture d'un autre fil). Nom : `\\.\pipe\opensidian-<SID>\mcp[-<coffre>].sock`. DACL du seul SID de l'utilisateur, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, SID du client contrôlé à chaque connexion, SID du serveur contrôlé par le pont et `claim`, niveau `SecurityIdentification`.
