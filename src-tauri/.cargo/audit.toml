@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# cargo-audit config (read from src-tauri/.cargo/audit.toml when run in src-tauri/).
+# Every ignored id has a reason + EXPIRY. Source of truth: supply-chain/vex.cdx.json; must match
+# [advisories].ignore in /deny.toml (scripts/supply-chain/vex-check.sh fails CI otherwise).
+[advisories]
+ignore = [
+  "RUSTSEC-2026-0543", # chrono unmaintained (transitive via serde_with). EXPIRES 2027-05-15
+]
+informational_warnings = ["unmaintained", "unsound", "notice"]
+
+[yanked]
+enabled = true
+update_index = true
