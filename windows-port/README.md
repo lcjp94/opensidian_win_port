@@ -30,7 +30,7 @@ Base : `develop` de l'amont (`jpzk/opensidian`), où le portage Windows est fusi
 - 2026-12-17 : **0.9.9 sortie**, avec l'accès pour agents sous Windows (#557, #558).
 - 2026-12-19 : #596 fermée par jpzk sans fusion : l'amont avait corrigé le même test de son côté (`shown_vault_path` aussi). Il demande d'autres PR.
 - 2026-12-20 : `develop` 7fcd7423 (146 commits) fusionné dans `windows` : un conflit, `main.rs` (notre correctif de #596 contre celui de l'amont), version de l'amont gardée ; le code de `windows` est de nouveau identique à `develop`. Windows : 1551 tests verts, 0 échec. #359 mise à jour (conflit dans `canvas-menus.js`, voir le tableau). **Piège des fins de ligne** : 888 fichiers de test (`*.out`, `*.err`, `*.base`, `*.meta`… de `src-tauri/src/tpl/golden/` et `src-tauri/tests/bases_corpus/`) n'ont pas de règle dans `.gitattributes` ; avec `core.autocrlf=true` (Git for Windows par défaut) ils sortent en CRLF et `golden_date_matrix` échoue (910 écarts). La CI Windows de l'amont ne le voit pas : elle force `core.autocrlf false` (`windows.yml`). Contournement local, sans toucher à la config : supprimer les fichiers que `git ls-files --eol` montre en `w/crlf`, puis `git -c core.autocrlf=false checkout -- .`.
-- 2026-12-20 : correctif du piège : branche `contrib/win-fixture-eol` (`47eed5db`), trois dossiers de corpus marqués `-text` dans `.gitattributes`. Clone Windows par défaut : 2 échecs avant (`golden_date_matrix`, `bases_src_sha256_list` ; et `tiny.pdf` du corpus abîmé), 1551 tests verts après ; CI Linux verte (run 50644956730). Fusionnée dans `windows` ; PR pas encore ouverte.
+- 2026-12-20 : correctif du piège : branche `contrib/win-fixture-eol` (`47eed5db`), trois dossiers de corpus marqués `-text` dans `.gitattributes`. Clone Windows par défaut : 2 échecs avant (`golden_date_matrix`, `bases_src_sha256_list` ; et `tiny.pdf` du corpus abîmé), 1551 tests verts après ; CI Linux verte (run 50644956730). Fusionnée dans `windows` ; PR #640 ouverte le jour même.
 
 Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/zero`, des tubes nommés ou jouent sur les droits Unix (`read250_tests` et quelques autres) sont réservés à Unix. Le renforcement #250 n'a pas encore de test Windows à lui.
 
@@ -44,6 +44,7 @@ Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/ze
 | [jpzk/opensidian#360](https://github.com/jpzk/opensidian/pull/360) | canevas : glisser sur le fond déplace la vue, Maj+glisser sélectionne | ouverte |
 | [jpzk/opensidian#361](https://github.com/jpzk/opensidian/pull/361) | `workspace.json` n'est plus réécrit à l'ouverture d'un coffre (attente de 17 s mesurée sous Windows) | à jour sur `develop` (2026-12-08, garde la « boot hold » R28.7 de l'amont + `wsUnchanged`) ; fusionnable |
 | [jpzk/opensidian#371](https://github.com/jpzk/opensidian/pull/371) | plugins : la fenêtre d'Omnisearch (`.prompt` sans `.modal`) a un fond et ne se ferme plus au clic | ouverte |
+| [jpzk/opensidian#640](https://github.com/jpzk/opensidian/pull/640) | gitattributes : corpus de test `bases_corpus`, `tpl/golden` et fixtures Excalidraw en `-text`, extraits octet pour octet sous Windows (2 tests en échec sinon) | ouverte |
 
 Quand une PR est fusionnée chez Morglaf ou l'amont, la retirer de ce tableau. Morglaf/opensidian#1 à #12 sont fusionnées (2026-11-28) ; #13 (icône) est fermée.
 
