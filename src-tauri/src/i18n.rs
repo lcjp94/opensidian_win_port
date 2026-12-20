@@ -275,7 +275,7 @@ mod tests {
                 let m = b.get_message(&id).unwrap_or_else(|| panic!("{code}: no {id}"));
                 if let Some(p) = m.value() {
                     let mut fa = FluentArgs::new();
-                    for v in ["v", "name", "count", "n", "path", "program", "plugin", "vault", "file", "folder", "version", "key", "url", "error", "lang", "addr", "range", "date", "files", "author", "license"] {
+                    for v in ["v", "name", "count", "n", "path", "program", "plugin", "vault", "file", "folder", "version", "key", "url", "error", "lang", "addr", "range", "date", "files", "author", "license", "line", "construct", "class", "from", "to", "template", "list", "mode", "regex"] {
                         fa.set(v, FluentValue::from("x"));
                     }
                     let mut errs = vec![];
@@ -400,6 +400,32 @@ mod tests {
         }
         assert!(n > 150, "only {n} menu call sites found");
         assert!(bad.is_empty(), "menu titles not extracted: {bad:?}");
+    }
+
+    /// The editor Paragraph submenu's six headings are real translated rows, each
+    /// with its own id (menu-heading-1..6), in every supported locale, and the
+    /// six labels are distinct so the list never shows six identical words.
+    #[test]
+    fn heading_menu_rows_exist_and_are_distinct_in_every_locale() {
+        let mut bad = vec![];
+        for (lang, _, _) in LANGS {
+            let mut seen = Vec::new();
+            for n in 1..=6 {
+                let id = format!("menu-heading-{n}");
+                let got = tr(lang, &id, &[]);
+                if got == id || got.trim().is_empty() {
+                    bad.push(format!("{lang} {id}: missing or falls back to id ({got:?})"));
+                }
+                if *lang == "en" && got != format!("Heading {n}") {
+                    bad.push(format!("en {id}: {got:?} != Heading {n}"));
+                }
+                if seen.contains(&got) {
+                    bad.push(format!("{lang} {id}: duplicate label {got:?}"));
+                }
+                seen.push(got);
+            }
+        }
+        assert!(bad.is_empty(), "heading row translations:\n{}", bad.join("\n"));
     }
 
     /// app-i18n phase B: the RTL set is exactly ar fa he ur; LTR languages never get dir=rtl;
@@ -631,6 +657,35 @@ mod tests {
         assert!(desc.chars().count() <= 60, "{desc}");
         for t in ["say(", "Notice(", "Notification", "toast(", "notify("] {
             assert!(!js.contains(t), "ui/agent.js calls {t}");
+        }
+    }
+    /* fold-heading: the arrow's aria-label / title and the collapsed-section marker go through
+       Ed.hfTx(id, English) in ui/editor.js and ui/main.js. Every id is in en with the literal
+       fallback as its text (so English stays as written), every locale translates it (not the
+       English copied over) and the four fold commands are translated in every locale too. */
+    #[test]
+    fn fold_heading_strings_are_in_every_locale_and_match_the_english_fallback() {
+        let srcs = [include_str!("../../ui/editor.js"), include_str!("../../ui/main.js")];
+        let mut seen = std::collections::BTreeSet::new();
+        for js in srcs {
+            for part in js.split("Ed.hfTx(\"edfold-").skip(1) {
+                let (id, tail) = part.split_once('"').expect("id");
+                let id = format!("edfold-{id}");
+                let lit = tail.strip_prefix(", \"").and_then(|t| t.split_once("\")")).map(|(f, _)| f).expect("literal fallback");
+                assert_eq!(en(&id, &[]).as_deref(), Some(lit), "{id}");
+                seen.insert(id);
+            }
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["edfold-fold", "edfold-folded", "edfold-unfold"]);
+        let ids = ["edfold-fold", "edfold-unfold", "edfold-folded", "cmd-editor-fold-all", "cmd-editor-unfold-all", "cmd-editor-fold-more", "cmd-editor-fold-less"];
+        for (code, _, _) in LANGS {
+            for id in ids {
+                let t = format_in(code, id, &[]).unwrap_or_else(|| panic!("{code}: no {id}"));
+                assert!(!t.trim().is_empty(), "{code} {id} empty");
+                if *code != "en" {
+                    assert_ne!(Some(&t), en(id, &[]).as_ref(), "{code} {id} is the English text");
+                }
+            }
         }
     }
     /* app-i18n (operator option A): Settings › Security paints every string through I18N
