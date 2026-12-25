@@ -12,45 +12,85 @@
    write `let _ = ...` WITH a reason next to it. */
 #![deny(unused_must_use)]
 use pulldown_cmark::{html, Event, LinkType, Options, Parser, Tag, TagEnd};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::State;
 
 mod appid;
+mod devperm; // devaccess: the ONE decision for every webview permission request (Settings › Security › Device access)
+mod audiorec; // #116: Audio recorder core plugin — the mic gate (audio-only, armed) and the save
+mod webmdur; // #197: a saved recording gets the Duration a live WebM muxer could not write
 mod builtins;
+mod callout; // #59: Obsidian callouts in the reading render
+mod basescmd; // Bases P2: vault IO, open-base handles and the windowed table query (bases_open / bases_query)
 use opensidian_lib::canvasfs;
 mod cfgstore;
+mod consent; // spawn-consent: native GTK prompts before trusting a vault and before every plugin spawn
+mod clip; // #37 C3-3: the editor menu clipboard rows (GTK CLIPBOARD, text only)
+mod mdtable; // #37 C3-7: the LP table menu (Row/Column/Sort/Align) as text transforms
 mod census; // census-gate (#30): the window-title census is opt-in (OPENSIDIAN_CENSUS=1 / devui)
 use opensidian_lib::datefmt;
 use opensidian_lib::graphq;
 use opensidian_lib::index;
+mod mcp; // Agent access (MCP): settings, socket + bridge, consent, the Host on vaultfs / index / File recovery
+mod agentchat; // agent-core: the Agent core plugin (BYOK tool-calling chat in the left sidebar), design/agent-design.md
 mod migrate;
+#[cfg(windows)]
+mod pick_win; // the system folder dialog for choosing a vault (pick_folder)
 use opensidian_lib::outline;
 mod pdf;
+mod pdfexport;
+mod pdflinks; // clickable link annotations on the PDF WebKitGTK prints
+mod pdfsave; // native Save PDF dialog (GtkFileChooserNative / IFileSaveDialog / NSSavePanel)
 mod plugins;
+mod excalnet; // goal excal-core: the Excalidraw "Allow network access" grant (app-side, per vault identity)
+mod basesnet; // Bases P2 (D-1): the "Bases: allow remote content" grant (app-side, per vault identity)
 mod plugin_store;
+#[cfg(windows)]
+mod http_win; // the plugin store's HTTPS client on Windows (WinHTTP), see plugin_store::http_get
+#[cfg(windows)]
+mod secrets_win; // app.secretStorage in the Windows Credential Manager, see secrets::run
+mod plugin_pins; // #251: plugin code pinned by sha256 (main.js, manifest.json, styles.css) in ~/.opensidian.json, enforced at load
 mod pasteimg;
 mod qscreate;
 mod perf;
+mod props; // #119: types.json, the vault property census, the Properties in document mode
 mod sandbox;
+#[cfg(target_os = "macos")]
+mod macos; // AppKit / WebKit / Security glue for the macOS port
 // cp-secrets: app.secretStorage over the OS keyring (Secret Service)
 mod secrets;
+mod security; // #144: Settings › Security — the one reader of the "security" key (docs/security-section.md)
 mod settings;
+mod tplcmd; // goal tpl-ui: the Templates core plugin backend around the tpl engine (render, confirmed file ops, Templater import)
 mod spawn;
 mod spawner;
+mod spawn_allow; // #74: "Always allow this program" grants (key + plugin/program fingerprints) in ~/.opensidian.json
 mod desk_http;
 mod desk_net;
 mod desk_proc;
+mod filemove; // #485: move / rename a non-note file from the explorer + its link rewrite
+mod filehist; // File recovery core plugin: local snapshots outside the vault (Sync-independent)
+mod history; // the snapshot store behind filehist (CAS + journal), std + sha2 only
+#[cfg(test)]
+mod testutil; // shared unit-test helpers (write_exe: no ETXTBSY from a write fd a parallel fork inherited)
 #[cfg(feature = "devui")]
 mod devui; // goal devui: DEV-ONLY UI hot reload, never in a default/release build
+mod i18n; // #220: UI translations (Project Fluent) — locales/<lang>/main.ftl embedded, shared with ui/i18n.js
 mod vaultlock;
 mod srcmode;
 mod themefs;
+mod oscolor; // #643: Adapt to system follows the OS live (Linux: xdg portal color-scheme -> GTK + UI event)
 mod updates;
 use opensidian_lib::vaultfs;
 mod watcher;
 mod winsize;
+mod reveal; // #281: a vault-boot window is shown ONCE, when the UI is in (bounded fail-open timer)
+mod wsmgr; // #94: named layouts in .obsidian/workspaces.json (Obsidian core Workspaces parity)
+mod dropticket; // #280: a native drop is a one-shot ticket; attach_files consumes it
+mod xdnd; // #51: the window's OS drop transport — only a drop naming a local file is ours, a link drag reaches the editor
 use index::{link_parts, links_in, resolve, tag_spans, Graph, Index};
 
 /* perf-index: root + in-memory Index (src/index.rs). The index replaces the
@@ -66,7 +106,7 @@ use index::{link_parts, links_in, resolve, tag_spans, Graph, Index};
    impossible by construction, not by locking discipline. */
 struct Vault {
     root: OnceLock<PathBuf>,
-    index: Mutex<Index>,
+    index: Arc<Mutex<Index>>,
     /// vaultbleed B: the flock that makes this the ONLY backend on the vault
     /// (vaultlock.rs); held until the process exits
     lock: OnceLock<vaultlock::VaultLock>,
@@ -75,11 +115,91 @@ struct Vault {
     /// baseline from its own later walk, and a note created in between was in
     /// neither the index nor any diff: never reported (the typing phase red
     /// "external create of TYPEGATE not in the tree", 4/8 runs under load).
-    seed: Mutex<Option<watcher::Snapshot>>,
+    seed: Arc<Mutex<Option<watcher::Snapshot>>>,
 }
 
 fn cur_vault(v: &Vault) -> Option<PathBuf> {
     v.root.get().cloned()
+}
+
+/* File recovery core plugin (stock 1.13.7, RECON A1-A19): local snapshots of
+   the open vault's notes, kept OUTSIDE the vault (filehist.rs, history/).
+   No Sync dependency: no account, no vault id from Sync, works with Sync
+   never configured. Hooks sit INSIDE the note writers (write_note_in,
+   create_note_in, update_links_in, move_note_in, delete_note_in), read_note
+   (A6 baseline on open) and the watcher tick (A8 external edits + the
+   deferred A7/A8 captures). Best effort: a history failure is logged, never
+   returned to a save. */
+static FILEHIST: filehist::FileHist = filehist::FileHist::new();
+
+/// (app data dir, store id) for the history of `root`; `None` = off: the
+/// core plugin switched off in .obsidian/core-plugins.json, or the extra
+/// kill switch OPENSIDIAN_HISTORY=0.
+#[cfg(not(test))]
+fn hist_locate(root: &Path) -> Option<(PathBuf, String)> {
+    if !recovery_switched_on(root) {
+        return None;
+    }
+    Some((hist_home()?.join(migrate::NEW_DATA), filehist::vault_id(root)))
+}
+
+/// the home dir the history store lives under (`<home>/.local/share/<APP_ID>`); None = off.
+/// Windows: the token-resolved profile (vaultlock::win_profile), since HOME is not set there.
+fn hist_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        vaultlock::win_profile()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod hist_home_tests {
+    /// Windows has no HOME (an app started from the Start menu or Explorer never sees one), so
+    /// File recovery must find its store from the profile, as the vault locks do (09-F5):
+    /// never from HOME (MSYS `/c/Users/x`) and never from `.` (the CWD)
+    #[test]
+    fn file_recovery_store_is_under_the_profile_on_windows() {
+        let p = crate::vaultlock::win_profile();
+        assert!(p.is_some(), "no profile dir resolved");
+        assert_eq!(super::hist_home(), p);
+    }
+}
+
+/// File recovery is switched on for `root`: its core plugin switch, and not the kill switch
+fn recovery_switched_on(root: &Path) -> bool {
+    if std::env::var("OPENSIDIAN_HISTORY").is_ok_and(|v| v == "0") {
+        return false;
+    }
+    let core = settings::vcfg_in(root, &settings::VaultCfg { file: "core-plugins".into(), patch: None }).unwrap_or_default();
+    filehist::plugin_on(&core)
+}
+
+/* Under `cargo test` the main.rs tests drive the writers against throwaway
+   vaults and must never write into $HOME: history is OFF unless a test sets
+   its own app-data dir on ITS thread (thread-local, so parallel tests never
+   see each other's store). */
+#[cfg(test)]
+thread_local! {
+    static HIST_TEST_DATA: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+/* a test whose vault is written from other threads (agent access sessions) names its
+   app-data dir per vault root instead */
+#[cfg(test)]
+static HIST_TEST_VAULTS: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn hist_test_vault(root: &Path, data: &Path) {
+    HIST_TEST_VAULTS.lock().unwrap_or_else(|e| e.into_inner()).push((root.to_path_buf(), data.to_path_buf()));
+}
+#[cfg(test)]
+fn hist_locate(root: &Path) -> Option<(PathBuf, String)> {
+    HIST_TEST_DATA
+        .with(|d| d.borrow().clone())
+        .or_else(|| HIST_TEST_VAULTS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(v, _)| v == root).map(|(_, d)| d.clone()))
+        .map(|d| (d, "test-vault".to_string()))
 }
 
 /* vaultbleed: a named point INSIDE a root+index critical path, where a test
@@ -119,12 +239,15 @@ fn bind_vault(v: &Vault, p: &Path) -> Result<(), String> {
 enum BindErr {
     Bound(PathBuf, PathBuf),
     Lock(vaultlock::LockErr),
+    /// #293: the sandbox was asked for and is not in force (sandbox::boot_may_bind)
+    Sandbox(String),
 }
 impl std::fmt::Display for BindErr {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             BindErr::Bound(cur, p) => write!(f, "this window already has a vault open ({}); open {} in a new window", cur.display(), p.display()),
             BindErr::Lock(e) => write!(f, "{e}"),
+            BindErr::Sandbox(why) => write!(f, "{} {why}", sandbox::REFUSED_HEAD),
         }
     }
 }
@@ -134,6 +257,21 @@ impl std::fmt::Display for BindErr {
 /// process, vaultbleed B) -> claim the root. The lock is stored only after the
 /// root claim succeeded; a failed claim drops (releases) it.
 fn bind_vault_locked(v: &Vault, p: &Path, lock_dir: &Path) -> Result<(), BindErr> {
+    claim_vault(v, p, lock_dir)?;
+    let (base, ix) = index_vault(p);
+    *v.index.lock().unwrap() = ix;
+    *v.seed.lock().unwrap() = Some(base);
+    Ok(())
+}
+
+/// The claim half of a bind: everything but the walk + index (refuse if bound,
+/// flock, set-once root, built-in themes, app.json).
+fn claim_vault(v: &Vault, p: &Path, lock_dir: &Path) -> Result<(), BindErr> {
+    // #293: every bind (boot, picker, create) consults the ONE decision first: asked for and
+    // not in force binds nothing — before the lock, the root or any vault write
+    if let sandbox::BootBind::Refuse(why) = sandbox::boot_may_bind(sandbox::landlock_enabled(), sandbox::outcome()) {
+        return Err(BindErr::Sandbox(why));
+    }
     if let Some(cur) = cur_vault(v) {
         return Err(BindErr::Bound(cur, p.to_path_buf()));
     }
@@ -147,12 +285,70 @@ fn bind_vault_locked(v: &Vault, p: &Path, lock_dir: &Path) -> Result<(), BindErr
     // dirs. Seeding writes only paths that do not exist (builtins.rs).
     builtins::seed_and_record(p);
     ensure_app_json(p);
-    let base = watcher::snapshot(p); // the watcher baseline: walked first, so nothing created after it is missed
-    let ix = span_timed!("index_build", Index::build(p), serde_json::json!({"notes": 0}));
-    *v.index.lock().unwrap() = ix;
-    *v.seed.lock().unwrap() = Some(base);
     Ok(())
 }
+
+/// The index half of a bind: the watcher baseline, walked first so nothing
+/// created after it is missed, then the one walk + read of every note.
+fn index_vault(p: &Path) -> (watcher::Snapshot, Index) {
+    let base = watcher::snapshot(p);
+    let ix = span_timed!("index_build", Index::build(p), serde_json::json!({"notes": 0}));
+    (base, ix)
+}
+
+/// issue #106: the BOOT bind (VAULT_DIR / argv / last vault). The claim is
+/// synchronous (a Busy or bad vault still exits before any window), but the
+/// walk + index of a big vault no longer runs in front of the window: a worker
+/// thread takes the index and seed locks FIRST — main waits only for that
+/// handshake — and fills them, while webkit starts and loads the page in
+/// parallel. Every reader (each command, the watcher's first tick) goes
+/// through `v.index.lock()` / `v.seed.lock()`, so it blocks until the build
+/// is in and never sees the empty index: same answers, same order (baseline
+/// before index), only overlapped with the webview start. A thread that
+/// cannot be spawned falls back to the synchronous build.
+fn bind_vault_boot(v: &Vault, p: &Path, lock_dir: &Path) -> Result<(), BindErr> {
+    claim_vault(v, p, lock_dir)?;
+    let (index, seed, root) = (Arc::clone(&v.index), Arc::clone(&v.seed), p.to_path_buf());
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new().name("index-build".into()).spawn(move || {
+        let mut sg = seed.lock().unwrap();
+        let mut ig = index.lock().unwrap();
+        let _ = held_tx.send(()); // both locks held: main may go on
+        let (base, ix) = index_vault(&root);
+        *ig = ix;
+        *sg = Some(base);
+    });
+    // Ok(()) = the worker holds both locks; Err = it ended (panicked) before
+    // taking them, or never started: build here, as before.
+    if spawned.is_err() || held_rx.recv().is_err() {
+        let (base, ix) = index_vault(p);
+        *v.index.lock().unwrap_or_else(|e| e.into_inner()) = ix;
+        *v.seed.lock().unwrap_or_else(|e| e.into_inner()) = Some(base);
+    }
+    Ok(())
+}
+/// #144 toggle 12 "Restart now": the old window (`restart`, the pid its --switch token names)
+/// holds the vault lock until it exits right after spawning us. While THAT pid is alive a busy
+/// lock is waited for (bounded, RESTART_LOCK_WAIT); once it is gone one last try decides. Any
+/// other boot (no restart token) keeps the immediate refusal.
+const RESTART_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+fn bind_vault_boot_after(v: &Vault, p: &Path, lock_dir: &Path, restart: Option<u32>) -> Result<(), BindErr> {
+    let t0 = std::time::Instant::now();
+    loop {
+        match bind_vault_boot(v, p, lock_dir) {
+            Err(BindErr::Lock(vaultlock::LockErr::Busy(_))) if restart.is_some_and(spawn::alive) && t0.elapsed() < RESTART_LOCK_WAIT => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(BindErr::Lock(vaultlock::LockErr::Busy(_))) if restart.is_some() && t0.elapsed() < RESTART_LOCK_WAIT => {
+                // the old window just exited: the kernel dropped its flock, one last try
+                eprintln!("[sec] restart: pid={} gone after {}ms, taking the vault", restart.unwrap_or(0), t0.elapsed().as_millis());
+                return bind_vault_boot(v, p, lock_dir);
+            }
+            r => return r,
+        }
+    }
+}
+
 /// census C4 (make-md): an opened vault always carries `.obsidian/app.json` —
 /// stock materializes it on open, so a plugin that reads it straight through
 /// the adapter (make-md: adapter.read(configDir + "/app.json")) gets `{}` on a
@@ -226,10 +422,6 @@ fn note_path_in(root: &Path, name: &str, create: bool) -> Option<PathBuf> {
     Some(p)
 }
 
-fn note_path(v: &State<Vault>, name: &str, create: bool) -> Option<PathBuf> {
-    note_path_in(&cur_vault(v)?, name, create)
-}
-
 /* ---- R29 image embeds: the vault-contained byte server ------------------
    The attacker's input here is a .md file that arrived by sync/clone/share,
    so a rendered document decides which path we read. The containment rule is
@@ -239,18 +431,59 @@ fn note_path(v: &State<Vault>, name: &str, create: bool) -> Option<PathBuf> {
    /etc and /usr for reading and sandbox.rs:94 reports it unsupported on this
    kernel; it is defence in depth that is currently absent.                */
 
-/// R29.8: what v1 serves — Obsidian's list minus `svg` (scriptable, and we have
-/// no sanitizer), `bmp` and `avif` (scope only). ext -> Content-Type.
-const IMG_TYPES: [(&str, &str); 5] = [
+/// R29.8: what is served — Obsidian's list minus `bmp` and `avif` (scope only).
+/// ext -> Content-Type.
+///
+/// `svg` was left out of v1 as scriptable with no sanitizer here. It is served
+/// now WITHOUT a sanitizer, because the page never lets an SVG run as a
+/// document: every place that shows one does it through `<img>` (image_html,
+/// editor.js imgEl, the canvas image card), and an SVG loaded as an image runs
+/// no script and fetches nothing, in WebKit and Chromium alike. Two fences
+/// stand behind that, in case some later code puts the URL somewhere else:
+///   - the page CSP keeps the image scheme out of frame/object/script sources
+///     (default-src 'self'), and navigation to it is refused (nav_allowed);
+///   - the SVG response itself carries `SVG_CSP` (below), a sandbox with no
+///     script and no network, so even opened as a document it is inert.
+const IMG_TYPES: [(&str, &str); 6] = [
     ("png", "image/png"),
     ("jpg", "image/jpeg"),
     ("jpeg", "image/jpeg"),
     ("gif", "image/gif"),
     ("webp", "image/webp"),
+    ("svg", "image/svg+xml"),
 ];
+
+/// The Content-Security-Policy every SVG response carries (see IMG_TYPES): no
+/// script, no network, no frames; only its own inline styles and data: images
+/// and fonts, which Illustrator-style exports embed.
+const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox";
+
+/// #276: the headers EVERY vault-image response carries, in one place so a
+/// unit test can pin them. `mime` is IMG_TYPES' Content-Type; an SVG (a
+/// document format) additionally gets SVG_CSP, so it stays inert even if it
+/// is ever opened as a document instead of through `<img>`.
+fn img_headers(mime: &'static str) -> Vec<(&'static str, &'static str)> {
+    let mut h = vec![("Content-Type", mime), ("X-Content-Type-Options", "nosniff"), ("Cache-Control", "no-store")];
+    if mime == "image/svg+xml" {
+        h.push(("Content-Security-Policy", SVG_CSP));
+    }
+    h
+}
 
 /// the scheme our images are served on; the CSP names it exactly (R29 / S1)
 const IMG_SCHEME: &str = "opensidian-img";
+/// WebView2 serves a custom protocol as http://<scheme>.localhost/... (not <scheme>://localhost/...);
+/// WebKitGTK and WKWebView keep the scheme form. One helper, so image_html and the CSP origins agree.
+fn custom_scheme_url(scheme: &str, path: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("http://{scheme}.localhost/{path}")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("{scheme}://localhost/{path}")
+    }
+}
 
 /// R29.10: the label the R29.4 banner carries in place of a REMOTE target.
 /// Both engines paint the same sentence (ui/editor.js `imgEl` sets it as
@@ -320,6 +553,7 @@ fn pct_decode(s: &str) -> Option<String> {
 ///     genuinely symlinked vault (req S2) working;
 ///  5. the LEAF must not be a symlink — that is the symlink-inside-the-vault-
 ///     pointing-out case, which canonicalizing the dir alone would not catch.
+#[cfg_attr(not(test), allow(dead_code))] // the R29.5 rule as a path check (tests); serving is contained_open (#250)
 fn img_path_in(root: &Path, target: &str) -> Option<PathBuf> {
     contained_in(root, target, |ext| IMG_TYPES.iter().any(|(e, _)| *e == ext), MAX_IMG_BYTES)
 }
@@ -329,21 +563,15 @@ fn img_path_in(root: &Path, target: &str) -> Option<PathBuf> {
 /// and the cap (`pdf::MAX_PDF_BYTES`) differ — so a PDF embed cannot escape by
 /// any route an image embed cannot (README "security design": `../`, `%2e%2e`,
 /// absolute, hidden, symlinked leaf, symlinked dir out of the vault).
+#[cfg_attr(not(test), allow(dead_code))]
 fn pdf_path_in(root: &Path, target: &str) -> Option<PathBuf> {
     contained_in(root, target, |ext| ext == pdf::PDF_EXT, pdf::MAX_PDF_BYTES)
 }
 
 /// the shared body of `img_path_in` / `pdf_path_in` (steps 1-5 above).
+#[cfg_attr(not(test), allow(dead_code))]
 fn contained_in(root: &Path, target: &str, ext_ok: impl Fn(&str) -> bool, cap: u64) -> Option<PathBuf> {
-    let dec = pct_decode(target)?;
-    if dec.contains('\0') {
-        return None;
-    }
-    let rel = safe_rel(&dec)?;
-    let ext = rel.extension()?.to_str()?.to_ascii_lowercase();
-    if !ext_ok(&ext) {
-        return None;
-    }
+    let rel = contained_rel(target, ext_ok)?;
     let croot = root.canonicalize().ok()?;
     let cdir = root.join(rel.parent().unwrap_or(Path::new(""))).canonicalize().ok()?;
     if !cdir.starts_with(&croot) {
@@ -357,14 +585,50 @@ fn contained_in(root: &Path, target: &str, ext_ok: impl Fn(&str) -> bool, cap: u
     Some(p)
 }
 
+/// steps 1-3 above: the lexical part of the rule (decode, NUL, `safe_rel`,
+/// extension allowlist) -> the vault-relative path
+fn contained_rel(target: &str, ext_ok: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    let dec = pct_decode(target)?;
+    if dec.contains('\0') {
+        return None;
+    }
+    let rel = safe_rel(&dec)?;
+    let ext = rel.extension()?.to_str()?.to_ascii_lowercase();
+    if !ext_ok(&ext) {
+        return None;
+    }
+    Some(rel)
+}
+
+/// #250 (audit F-9): what the app SERVES goes through here, not through the
+/// path check above. Steps 1-3, then the file is OPENED by `vaultfs` (the
+/// openat walk from the vault fd, O_NOFOLLOW at every component and on the
+/// leaf, O_NONBLOCK, regular file by fstat on the fd) and the cap is checked
+/// on that fd. The caller reads (or queues) THAT fd: no path is resolved
+/// again between the check and the read, so a leaf or folder swapped for a
+/// symlink afterwards cannot redirect it. Stricter than step 4 on purpose: a
+/// symlinked folder is refused even when it points back inside the vault
+/// (the note index never lists files below one either).
+fn contained_open(root: &Path, target: &str, ext_ok: impl Fn(&str) -> bool, cap: u64) -> Option<(PathBuf, fs::File)> {
+    let rel = contained_rel(target, ext_ok)?;
+    let f = vaultfs::Vault::open(root).ok()?.open_read(&rel).ok()?;
+    (f.metadata().ok()?.len() <= cap).then_some((rel, f))
+}
+
+/// #250: the opened PDF for an embed target (the `pdf_path_in` rule, fd-based)
+fn pdf_open_in(root: &Path, target: &str) -> Option<fs::File> {
+    contained_open(root, target, |ext| ext == pdf::PDF_EXT, pdf::MAX_PDF_BYTES).map(|(_, f)| f)
+}
+
 /// R29: bytes + Content-Type for a contained image, or None. The type comes
 /// from OUR allowlist, never from the file, and the response is served
 /// `nosniff` so a mislabeled blob cannot be re-interpreted as script.
+/// #250: read from the fd `contained_open` checked, capped on that fd.
 fn serve_image(root: &Path, target: &str) -> Option<(&'static str, Vec<u8>)> {
-    let p = img_path_in(root, target)?;
-    let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+    let (rel, f) = contained_open(root, target, |ext| IMG_TYPES.iter().any(|(e, _)| *e == ext), MAX_IMG_BYTES)?;
+    let ext = rel.extension()?.to_str()?.to_ascii_lowercase();
     let mime = IMG_TYPES.iter().find(|(e, _)| *e == ext).map(|(_, m)| *m)?;
-    Some((mime, fs::read(&p).ok()?))
+    Some((mime, vaultfs::read_fd(f, MAX_IMG_BYTES).ok()?))
 }
 
 /// percent-ENCODE a vault-relative path for the `opensidian-img:` URL. Unreserved
@@ -394,7 +658,7 @@ fn pct_encode(s: &str) -> String {
    inside the vault), and the type comes from OUR list. */
 
 /// ext -> Content-Type. Anything not listed is refused.
-const MEDIA_TYPES: [(&str, &str); 12] = [
+const MEDIA_TYPES: [(&str, &str); 13] = [
     ("mp3", "audio/mpeg"),
     ("m4a", "audio/mp4"),
     ("ogg", "audio/ogg"),
@@ -402,6 +666,7 @@ const MEDIA_TYPES: [(&str, &str); 12] = [
     ("opus", "audio/ogg"),
     ("wav", "audio/wav"),
     ("flac", "audio/flac"),
+    ("3gp", "audio/3gpp"), // #116: stock audio embed set (canvasfs MEDIA_EXTS too)
     ("webm", "video/webm"),
     ("mp4", "video/mp4"),
     ("m4v", "video/mp4"),
@@ -425,6 +690,7 @@ fn media_mime(ext: &str) -> Option<&'static str> {
 /// openat(O_NOFOLLOW) per component, and check the OPENED fd is a regular
 /// file (O_NONBLOCK so a FIFO cannot hang the open). No path is re-resolved
 /// between the check and the read.
+#[cfg(unix)]
 fn media_open(root: &Path, rel: &Path) -> Option<fs::File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -456,6 +722,14 @@ fn media_open(root: &Path, rel: &Path) -> Option<fs::File> {
     }
     let f = fs::File::from(open_at(dir.as_raw_fd(), leaf, libc::O_RDONLY | libc::O_NONBLOCK)?);
     f.metadata().ok()?.is_file().then_some(f)
+}
+
+/// Windows: the same refusals through vaultfs's handle walk (every component opened as itself, a
+/// reparse point refused), and the OPENED handle must be a regular file.
+#[cfg(windows)]
+fn media_open(root: &Path, rel: &Path) -> Option<fs::File> {
+    let v = vaultfs::Vault::open(root).ok()?;
+    v.open_read(rel).ok().filter(|f| f.metadata().map(|m| m.is_file()).unwrap_or(false))
 }
 
 /// cvf-mediasrv (ruling 1.2): rename ONE media file inside the vault — the
@@ -530,6 +804,7 @@ fn media_read_in(root: &Path, path: &str, offset: u64) -> Result<(u64, Vec<u8>),
 #[tauri::command]
 fn media_read(v: State<Vault>, path: String, offset: u64) -> Result<tauri::ipc::Response, String> {
     span_timed!("media_read", (|| {
+        media_allowed("media_read")?;
         let root = cur_vault(&v).ok_or("no vault open")?;
         let (size, body) = media_read_in(&root, &path, offset)?;
         let mut out = Vec::with_capacity(8 + body.len());
@@ -559,6 +834,21 @@ fn media_read(v: State<Vault>, path: String, offset: u64) -> Result<tauri::ipc::
 /// itself never reaches the DOM: an attribute a note controls is a beacon the
 /// moment some later CSS/JS reads it.
 fn image_html(imgs: &[String], target: &str, alt: &str) -> String {
+    if is_remote_img(target) {
+        // #144 toggle 1 (Load external resources), layer 1. On: an https target mints
+        // its element with the URL (the CSP's img-src / media-src carry https: only
+        // then — security::csp_remote). Off (default) or http://: R29.4's banner, the
+        // URL never reaches the DOM, and the banner names the setting that is the cause.
+        let on = security::remote_on();
+        if on && url_scheme(target).as_deref() == Some("https") {
+            return remote_html(target, alt);
+        }
+        let why = if on { security::REMOTE_HTTP_ONLY_HTTPS.to_string() } else { security::remote_off_text() };
+        return format!(
+            "<span class=\"imgmiss\" data-sec=\"remoteMedia\">\u{201c}{REMOTE_IMG_LABEL}\u{201d} was blocked. <span class=\"secwhy\">{}</span></span>",
+            esc(&why)
+        );
+    }
     if url_scheme(target).is_some() {
         return format!(
             "<span class=\"imgmiss\">\u{201c}{REMOTE_IMG_LABEL}\u{201d} could not be found.</span>"
@@ -570,11 +860,17 @@ fn image_html(imgs: &[String], target: &str, alt: &str) -> String {
     if is_pdf_target(path) {
         return pdf_html(imgs, path, frag, alt);
     }
+    // #116: `![](x.webm)` — an audio player (no fragment form), like `![[x.webm]]`
+    if frag.is_empty() && !target.contains('#') && is_audio_target(path) {
+        return audio_html(path, alt);
+    }
     let dec = pct_decode(target).unwrap_or_else(|| target.to_string());
     match index::resolve(imgs, &dec).map(|i| &imgs[i]) {
+        // #144 toggle 4 off: a resolved vault image gets the placeholder, never a URL
+        Some(rel) if !security::media_on() => media_off_html(rel),
         Some(rel) => format!(
-            "<img class=\"vimg\" src=\"{IMG_SCHEME}://localhost/{}\" alt=\"{}\">",
-            pct_encode(rel),
+            "<img class=\"vimg\" src=\"{}\" alt=\"{}\">",
+            custom_scheme_url(IMG_SCHEME, &pct_encode(rel)),
             esc(alt)
         ),
         None => format!(
@@ -582,6 +878,61 @@ fn image_html(imgs: &[String], target: &str, alt: &str) -> String {
             esc(target)
         ),
     }
+}
+
+/// #144 toggle 4 OFF: the placeholder an image / PDF / audio embed gets instead of its element.
+/// `name` = the file's last path component (escaped); no URL, no data-* path reaches the DOM.
+fn media_off_html(name: &str) -> String {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    format!(
+        "<span class=\"imgmiss secmedia\" data-sec=\"vaultMedia\">{} \u{2014} {} <span class=\"secwhy\">{}</span></span>",
+        esc(base),
+        security::MEDIA_OFF,
+        esc(&security::named("vaultMedia"))
+    )
+}
+
+/// #144 toggle 1 ON: the element for an https:// embed. Audio / video by the path's
+/// extension (query / fragment ignored), everything else an image. preload none +
+/// lazy + no-referrer: rendering a note sends no Referer and a player fetches only on Play.
+fn remote_html(url: &str, alt: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    let (u, a) = (esc(url), esc(alt));
+    if ["mp4", "m4v", "mov", "ogv"].contains(&ext.as_str()) {
+        format!("<video class=\"rmedia\" controls preload=\"none\" src=\"{u}\" title=\"{a}\"></video>")
+    } else if AUDIO_EXTS.contains(&ext.as_str()) {
+        format!("<audio class=\"rmedia\" controls preload=\"none\" src=\"{u}\" title=\"{a}\"></audio>")
+    } else {
+        format!("<img class=\"rimg\" src=\"{u}\" alt=\"{a}\" loading=\"lazy\" referrerpolicy=\"no-referrer\">")
+    }
+}
+
+/// #116 audio embeds: the extensions `![[x.webm]]` / `![](x.mp3)` play as an <audio> player
+/// (stock's audio set; ui/editor.js Ed.AUDIO_EXTS is the same list)
+const AUDIO_EXTS: [&str; 7] = ["mp3", "webm", "wav", "m4a", "ogg", "3gp", "flac"];
+
+/// #116: is this embed target an audio file (`![[Recording 20261115.webm]]`)?
+fn is_audio_target(target: &str) -> bool {
+    target
+        .rsplit_once('.')
+        .is_some_and(|(s, e)| !s.is_empty() && AUDIO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// #116: the html for ONE audio embed — an EMPTY span carrying the note's target (escaped) and the
+/// alt; ui/editor.js Ed.audioFill resolves the target against the vault's media list (canvas_io
+/// media, the same list live preview uses) and builds the <audio>, so both views paint one element.
+/// No path is minted here: an unresolved or escaping target gets no player, only the banner.
+fn audio_html(target: &str, alt: &str) -> String {
+    // #144 toggle 4 off: no span for Ed.audioFill to resolve — the placeholder (target's name only)
+    if !security::media_on() {
+        return media_off_html(&pct_decode(target).unwrap_or_else(|| target.to_string()));
+    }
+    format!(
+        "<span class=\"internal-embed media-embed audio-embed\" data-target=\"{}\" data-alt=\"{}\"></span>",
+        esc(target),
+        esc(alt)
+    )
 }
 
 /// pdfembed: `#page=N`, `#height=N`, `#page=N&height=N` -> (page, height).
@@ -611,6 +962,8 @@ fn pdf_frag(frag: &str) -> (usize, Option<u32>) {
 fn pdf_html(imgs: &[String], target: &str, frag: &str, alt: &str) -> String {
     let dec = pct_decode(target).unwrap_or_else(|| target.to_string());
     match index::resolve(imgs, &dec).map(|i| &imgs[i]).filter(|r| is_pdf_target(r)) {
+        // #144 toggle 4 off: no data-pdf for Ed.pdfFill (pdf_info would refuse anyway)
+        Some(rel) if !security::media_on() => media_off_html(rel),
         Some(rel) => {
             let (page, h) = pdf_frag(frag);
             format!(
@@ -652,13 +1005,339 @@ fn is_pdf_target(target: &str) -> bool {
 /// i.e. what the frame waits for before it can size itself.
 #[tauri::command]
 async fn pdf_info(v: State<'_, Vault>, path: String, otel: Option<perf::Ctx>) -> Result<Option<pdf::Info>, String> {
-    let Some(p) = cur_vault(&v).and_then(|r| pdf_path_in(&r, &path)) else { return Ok(None) };
+    // #144 toggle 4: refused BEFORE the path is resolved or the worker queued
+    media_allowed("pdf_info")?;
+    let Some(f) = cur_vault(&v).and_then(|r| pdf_open_in(&r, &path)) else { return Ok(None) };
     let (tx, rx) = std::sync::mpsc::channel();
-    pdf::queue_info(p, Box::new(move |i| {
+    pdf::queue_info_file(f, Box::new(move |i| {
         let _ = tx.send(i);
     }));
     span_timed!(otel => "pdf_info", tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten()).await)
         .map_err(|e| e.to_string())
+}
+
+/* ---- PDF export ----------------------------------------------------------
+   The modal in ui/pdfexport.js calls `export_pdf`. The note is read through
+   vaultfs; local images come from the vault and remote images are fetched
+   only for this explicit export (https only, no private/local hosts, capped, net_allowed). Rendering
+   and printing live in pdfexport.rs; the result is written beside the note
+   as <name>.pdf through vaultfs::write_atomic. */
+
+fn pdf_opt_bool(o: &serde_json::Value, k: &str, d: bool) -> bool {
+    o.get(k).and_then(|v| v.as_bool()).unwrap_or(d)
+}
+
+fn pdf_opt_str(o: &serde_json::Value, k: &str, d: &str) -> String {
+    o.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string()
+}
+
+fn pdf_percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let h = |c: u8| (c as char).to_digit(16);
+            if let (Some(a), Some(c)) = (h(b[i + 1]), h(b[i + 2])) {
+                out.push((a * 16 + c) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn pdf_norm_rel(p: &Path) -> Option<String> {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Normal(s) => out.push(s),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then(|| vaultfs::rel_slash(&out))
+}
+
+/// Resolve a markdown image destination to a vault-relative image path. Local
+/// paths are tried relative to the note first, then as vault paths. Always
+/// confined to the vault; the read below goes through vaultfs.
+fn pdf_local_image(note_rel: &Path, images: &[String], url: &str) -> Option<String> {
+    let raw = url.split(['?', '#']).next().unwrap_or(url);
+    let decoded = pdf_percent_decode(raw);
+    let decoded = decoded.strip_prefix("./").unwrap_or(&decoded);
+    let mut cands: Vec<String> = Vec::new();
+    if let Some(rest) = decoded.strip_prefix('/') {
+        if let Some(n) = pdf_norm_rel(Path::new(rest)) {
+            cands.push(n);
+        }
+    } else {
+        if let Some(dir) = note_rel.parent() {
+            if let Some(n) = pdf_norm_rel(&dir.join(decoded)) {
+                cands.push(n);
+            }
+        }
+        if let Some(n) = pdf_norm_rel(Path::new(decoded)) {
+            cands.push(n);
+        }
+    }
+    // Prefer an exact vault path over a suffix match, and an exact
+    // note-relative candidate over a vault-relative one; only then fall back
+    // to suffix matches in the same candidate order.
+    for c in &cands {
+        if let Some(hit) = images.iter().find(|x| *x == c) {
+            return Some(hit.clone());
+        }
+    }
+    for c in &cands {
+        let suffix = format!("/{c}");
+        if let Some(hit) = images.iter().find(|x| x.ends_with(&suffix)) {
+            return Some(hit.clone());
+        }
+    }
+    None
+}
+
+struct PdfExportState<'a> {
+    root: &'a Path,
+    note_rel: &'a Path,
+    images: &'a [String],
+    cache: HashMap<String, Option<String>>,
+    // F1a/F1e: remoteMedia gate + per-export count/total byte caps
+    remote: pdfexport::RemoteBudget,
+}
+
+impl<'a> PdfExportState<'a> {
+    fn resolve(&mut self, url: &str) -> Option<String> {
+        if let Some(v) = self.cache.get(url) {
+            return v.clone();
+        }
+        let val = self.resolve_uncached(url);
+        self.cache.insert(url.to_string(), val.clone());
+        val
+    }
+
+    fn resolve_uncached(&mut self, url: &str) -> Option<String> {
+        if url.starts_with("data:image/") && url.len() <= 16 * 1024 * 1024 {
+            return Some(url.to_string());
+        }
+        if url.starts_with("http://") || url.starts_with("https://") {
+            let bytes = self.remote.fetch(url, &mut |u: &str, cap: u64| pdfexport::fetch_remote(u, cap))?;
+            let mime = pdfexport::image_mime(&bytes, url);
+            return Some(format!("data:{mime};base64,{}", vaultfs::b64_encode(&bytes)));
+        }
+        let rel = pdf_local_image(self.note_rel, self.images, url)?;
+        let bytes = vaultfs::read(self.root, Path::new(&rel), pdfexport::MAX_IMAGE_BYTES)
+            .map_err(|e| eprintln!("[pdf] image {rel}: {e}"))
+            .ok()?;
+        let mime = pdfexport::image_mime(&bytes, url);
+        Some(format!("data:{mime};base64,{}", vaultfs::b64_encode(&bytes)))
+    }
+}
+
+fn export_pdf_core(app: &tauri::AppHandle, win: &tauri::Window, name: &str, opts: &serde_json::Value) -> Result<Option<String>, String> {
+    use tauri::Manager;
+    let v = app.state::<Vault>();
+    // User-facing errors: a localized sentence (locales/*/main.ftl); the OS or
+    // print detail goes into its { $error } placeholder.
+    let lang = ui_lang();
+    let err = |id: &str, e: &dyn std::fmt::Display| i18n::tr(lang, id, &[("error", e.to_string().as_str())]);
+    let root = cur_vault(&v).ok_or_else(|| i18n::tr(lang, "pdf-export-error-no-vault", &[]))?;
+    let rel = note_rel(name).ok_or_else(|| i18n::tr(lang, "pdf-export-error-bad-name", &[]))?;
+    let content = vaultfs::read_string(&root, &rel, index::MAX_NOTE_BYTES).map_err(|e| err("pdf-export-error-read", &e))?;
+    let images = v.index.lock().unwrap_or_else(|e| e.into_inner()).images().to_vec();
+    let title = rel.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let title = title.strip_suffix(".md").unwrap_or(&title).to_string();
+    let include_title = pdf_opt_bool(opts, "include_title", true);
+    let page_size = pdf_opt_str(opts, "page_size", "A4");
+    let landscape = pdf_opt_bool(opts, "landscape", false);
+    let margin = pdf_opt_str(opts, "margin", "Normal");
+    let scale = opts.get("scale").and_then(|x| x.as_u64()).unwrap_or(100).clamp(10, 200) as u32;
+    let font_size = opts.get("font_size").and_then(|x| x.as_u64()).unwrap_or(14).clamp(8, 24) as u32;
+    let keep_headings = pdf_opt_bool(opts, "keep_headings", true);
+    let neutral_colors = pdf_opt_bool(opts, "neutral_colors", false);
+    let page_numbers = pdf_opt_bool(opts, "page_numbers", true);
+    let paper = pdfexport::paper_name(&page_size);
+    let (_, margin_mm, body_pad) = pdfexport::margin_setup(&margin);
+    let footer_margin = pdfexport::footer_margin_mm(margin_mm, body_pad, page_numbers);
+    let bottom_margin = if page_numbers { footer_margin } else { margin_mm };
+    // Ask where to save first (native dialog: XDG portal / GTK on Linux,
+    // IFileSaveDialog on Windows, NSSavePanel on macOS). Cancelling here does
+    // no print work and leaves the export modal open.
+    let dialog_title = i18n::tr(lang, "pdf-export-title", &[]);
+    let accept = i18n::tr(lang, "pdf-export-submit", &[]);
+    let default_name = format!("{title}.pdf");
+    // Start in the user's Downloads folder, not next to the note.
+    let default_dir = pdfsave::downloads_dir(app.path());
+    // F6: a name typed without ".pdf" gets the suffix, but if "<name>.pdf"
+    // already exists the dialog never confirmed overwriting it, so it is shown
+    // again with that exact name (its native overwrite prompt then asks).
+    let mut ask_dir = default_dir;
+    let mut ask_name = default_name;
+    let mut tries = 0;
+    let ask = || -> Result<Option<PathBuf>, String> {
+        loop {
+            let Some(answer) = pdfsave::save_dialog(win, &dialog_title, &accept, &ask_dir, &ask_name).map_err(|e| err("pdf-export-error-dialog", &e))? else {
+                return Ok(None);
+            };
+            match pdfsave::pdf_target(&answer) {
+                pdfsave::PdfTarget::Write(p) => return Ok(Some(p)),
+                pdfsave::PdfTarget::AskAgain { dir, name } => {
+                    tries += 1;
+                    if tries >= 5 {
+                        return Ok(None);
+                    }
+                    ask_dir = dir;
+                    ask_name = name;
+                }
+            }
+        }
+    };
+    // F1d: the note is rendered (local images read, remote ones fetched) only
+    // after the dialog returned a path; cancelling sends no request at all.
+    // F1a: remote images only under the EFFECTIVE remoteMedia setting (off by
+    // default, forced off by offline and lockdown in security::effective);
+    // off = no fetch, the image renders as its alt text.
+    let remote_ok = security::effective(&cfg_value()).sec.remote_media;
+    let render = || {
+        let mut st = PdfExportState { root: &root, note_rel: &rel, images: &images, cache: HashMap::new(), remote: pdfexport::RemoteBudget::new(remote_ok) };
+        let mut img = |u: &str| st.resolve(u);
+        let render_opts = pdfexport::RenderOptions {
+            include_title,
+            scale,
+            body_pad,
+            font_size,
+            keep_headings,
+            neutral_colors,
+            page_numbers,
+        };
+        pdfexport::render_html_with(&content, &title, &mut img, &render_opts)
+    };
+    let Some((chosen, rendered)) = pdfexport::render_after_dialog(ask, render)? else {
+        return Ok(None);
+    };
+    let html = rendered.html;
+    // F4: the print writes into a private 0700 temp dir that is removed on
+    // every path, the timeout included (pdfexport::print_via_private_tmp).
+    let bytes = pdfexport::print_via_private_tmp(&std::env::temp_dir(), std::time::Duration::from_secs(35), |out, done| {
+        app.run_on_main_thread(move || {
+            pdfexport::start_print_on_main(html, out, paper, landscape, margin_mm, bottom_margin, done);
+        })
+        .map_err(|e| e.to_string())
+    })
+    .map_err(|e| match e {
+        pdfexport::PrintErr::Temp(e) => err("pdf-export-error-temp", &e),
+        pdfexport::PrintErr::Print(e) => err("pdf-export-error-print", &e),
+        pdfexport::PrintErr::Timeout => i18n::tr(lang, "pdf-export-error-timeout", &[]),
+    })?;
+    // Link annotations: the print paints each link box in an encoded colour,
+    // pdflinks turns the boxes into /Link annotations. A failure here keeps
+    // the PDF, just without clickable links.
+    let bytes = match pdflinks::add(&bytes, &rendered.marks) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[pdf] link annotations skipped: {e}");
+            bytes
+        }
+    };
+    let bytes = if page_numbers {
+        let template = i18n::tr(lang, "pdf-export-page-number", &[("n", "{n}"), ("count", "{total}")]);
+        match pdflinks::add_page_numbers(&bytes, &template, footer_margin) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[pdf] page numbers skipped: {e}");
+                bytes
+            }
+        }
+    } else {
+        bytes
+    };
+    // F7: in-vault vs outside is decided on canonical paths; outside the
+    // vault the write is atomic too (temp in the same dir, fsync, rename).
+    let saved = match pdfsave::save_dest(&root, &chosen).map_err(|e| err("pdf-export-error-save", &e))? {
+        pdfsave::SaveDest::InVault(rel_out) => {
+            vaultfs::write_atomic(&root, &rel_out, &bytes).map_err(|e| err("pdf-export-error-save", &e))?;
+            vaultfs::rel_slash(&rel_out)
+        }
+        pdfsave::SaveDest::Outside(out) => {
+            pdfsave::write_atomic_outside(&out, &bytes).map_err(|e| err("pdf-export-error-save", &e))?;
+            out.to_string_lossy().into_owned()
+        }
+    };
+    Ok(Some(saved))
+}
+
+/// Gate: vault-confined + native consent. Reads the note and its local images
+/// through vaultfs. The native Save dialog (pdfsave::save_dialog — XDG portal
+/// / GTK on Linux, IFileSaveDialog on Windows, NSSavePanel on macOS) picks the
+/// destination; that dialog is the user's consent to write exactly that file.
+/// The in-vault test runs on canonical paths (pdfsave::save_dest). A path
+/// inside the vault goes through vaultfs::write_atomic; a path outside the
+/// vault goes through pdfsave::write_atomic_outside (temp in the same dir,
+/// fsync, rename), only at the exact path the dialog returned
+/// (and cancelled = Ok(None), nothing written or fetched). Remote images are
+/// fetched only after the dialog, only while the effective remoteMedia is on,
+/// within per-export count/total caps, with timeouts and
+/// byte caps (pdfexport::fetch_remote).
+#[tauri::command]
+async fn export_pdf(app: tauri::AppHandle, win: tauri::Window, name: String, opts: serde_json::Value) -> Result<Option<String>, String> {
+    use tauri::Manager;
+    let open_after = pdf_opt_bool(&opts, "open_after_export", false);
+    let app_core = app.clone();
+    let win_core = win.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || export_pdf_core(&app_core, &win_core, &name, &opts))
+        .await
+        .map_err(|e| e.to_string())??;
+    if open_after {
+        if let Some(path) = &saved {
+            let root = { let v = app.state::<Vault>(); cur_vault(&v) };
+            if let Some(root) = root {
+                if let Err(e) = pdf_open_exported(&win, &root, path).await {
+                    eprintln!("[pdf] open exported {path}: {e}");
+                }
+            }
+        }
+    }
+    Ok(saved)
+}
+
+/// Open the PDF that export_pdf just wrote with the OS opener, through the same
+/// native open consent as file_open_default (Deny = nothing started). The path
+/// comes from the save dialog, never from the page.
+async fn pdf_open_exported(win: &tauri::Window, root: &Path, path: &str) -> Result<(), String> {
+    spawn_allowed("shell path", None)?;
+    #[cfg(windows)]
+    win_shell_gate(root, "path", path)?;
+    let desk_proc::ShellPrep { slot, opener, target: t, ask } = desk_proc::shell_prepare(root, "path", path)?;
+    if !ask {
+        return Err("EINVAL: not a file".into());
+    }
+    if !consent::ask(slot, win.clone(), consent::Kind::Spawn, consent::open_question(&opener, &t.arg)).await? {
+        eprintln!("[pdf] open exported {:?}: denied by the user", t.arg);
+        return Err(format!("EPERM: open {} denied by the user", t.arg));
+    }
+    let opener_path = desk_proc::opener_path(std::env::var_os("PATH"), root);
+    let seen = desk_proc::trust_epoch_now();
+    #[cfg(windows)]
+    let r = desk_proc::shell_open(seen, &t, &opener, opener_path, || true, |_l| {
+        win_exec_target_ok(&t.arg)?;
+        win_shell_execute(std::ffi::OsStr::new(&t.arg), "open")
+    });
+    #[cfg(unix)]
+    let r = desk_proc::shell_open(seen, &t, &opener, opener_path, || true, |l| {
+        let mut cmd = std::process::Command::new(l.program());
+        l.apply(&mut cmd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        cmd.spawn().map_err(|e| desk_proc::opener_err(&opener.file, &e))
+    })
+    .map(|mut c| {
+        std::thread::spawn(move || {
+            let _ = c.wait();
+        });
+    });
+    r
 }
 
 /* ---- R31 drop-to-attach (feedback #18), MOVE since osdrop -----------------
@@ -667,8 +1346,8 @@ async fn pdf_info(v: State<'_, Vault>, path: String, otel: Option<perf::Ctx>) ->
    here. The whole behaviour lives in `attach_drop` below: it takes the vault,
    the note being edited and the dropped paths, MOVES what it is allowed to
    move and RETURNS the text to insert. The Tauri command and the
-   WindowEvent::DragDrop handler are pass-throughs. The transport (a real XDND
-   drag from another X client -> wry/WebKitGTK -> WindowEvent::DragDrop ->
+   drop transport (xdnd.rs) are pass-throughs. The transport (a real XDND
+   drag from another X client -> WebKitGTK -> xdnd (a local-file uri-list only, #51) ->
    `drop-files` -> attach_files) is exercised end to end by the release-
    mandatory gate phase `osdrop`, which drags with real pointer input.
 
@@ -789,7 +1468,7 @@ struct Attached {
 /// root with a visible notice, never silently. Returns (dir, notice).
 fn attach_dir(root: &Path) -> Result<(PathBuf, Option<String>), DropErr> {
     let croot = root.canonicalize().map_err(|_| DropErr::BadAttachDir)?;
-    let cfg = fs::read_to_string(root.join(".obsidian/app.json")).unwrap_or_default();
+    let cfg = vcfg_read(root, ".obsidian/app.json").unwrap_or_default();
     let want = serde_json::from_str::<serde_json::Value>(&cfg)
         .ok()
         .and_then(|v| v.get("attachmentFolderPath")?.as_str().map(str::to_string))
@@ -863,7 +1542,7 @@ fn attach_drop(root: &Path, note: &str, paths: &[PathBuf]) -> Result<Attached, D
     let (dir, notice) = attach_dir(root)?;
     let croot = root.canonicalize().map_err(|_| DropErr::BadAttachDir)?;
     let rel_path = dir.strip_prefix(&croot).map_err(|_| DropErr::BadAttachDir)?.to_path_buf();
-    let rel_dir = rel_path.display().to_string();
+    let rel_dir = vaultfs::rel_slash(&rel_path);
     // audit #6: every create/rename/unlink below is relative to this dir fd
     let vfs = vaultfs::Vault::open(root).map_err(|_| DropErr::BadAttachDir)?;
     let mut out = Attached::default();
@@ -947,22 +1626,61 @@ fn attach_one(vfs: &vaultfs::Vault, dir: &Path, p: &Path) -> Result<(String, Opt
    async runtime instead of the event loop (rule of order: no lag the user can
    feel). The index learns the copied images here because BOTH renderers
    resolve `![[x.png]]` against `Index::images()` (R29.11) — a file copied but
-   not indexed would not paint. */
+   not indexed would not paint.
+   #280: the page no longer names the paths. The native drop transport (xdnd.rs) stored them
+   under a one-shot ticket (dropticket.rs) and the page only got that ticket + the display
+   names; this command takes the ticket and consumes it (attach_ticket). A raw path, an
+   unknown, reused, expired or other-window ticket is refused before anything is touched. */
 #[tauri::command]
 async fn attach_files(
+    win: tauri::Window,
     v: State<'_, Vault>,
     note: String,
-    paths: Vec<PathBuf>,
+    ticket: String,
     otel: Option<perf::Ctx>,
 ) -> Result<Attached, String> {
     let root = cur_vault(&v).ok_or("no vault open")?;
-    let n = paths.len();
-    let a = span_timed!(otel => "attach_files", attach_drop(&root, &note, &paths), serde_json::json!({"files": n}))
-        .map_err(|e| e.say())?;
+    let a = span_timed!(otel => "attach_files", attach_ticket(&root, &note, win.label(), &ticket), serde_json::json!({}))?;
+    index_attached(&v, &a);
+    Ok(a)
+}
+
+/// #280 THE gate in front of attach_drop for a drop: the paths come from the ticket the
+/// native drop minted, never from the caller. The ticket is consumed first (single use,
+/// whatever happens next); an Err here has moved, copied and created nothing.
+fn attach_ticket(root: &Path, note: &str, win: &str, ticket: &str) -> Result<Attached, String> {
+    let paths = dropticket::take(win, ticket).map_err(|e| {
+        eprintln!("[osdrop] attach_files refused: {e:?}");
+        e.say()
+    })?;
+    attach_drop(root, note, &paths).map_err(|e| e.say())
+}
+
+/// R29.11: both renderers resolve ![[x.png]] against the index, so it learns what landed
+fn index_attached(v: &Vault, a: &Attached) {
     let mut ix = v.index.lock().unwrap();
     for rel in &a.copied {
         ix.add_image(rel);
     }
+}
+
+/* #280 R31.7 "Insert attachment" (the typed path, the keyboard road for people and probes
+   with no pointer) names its path in the PAGE, so it cannot be told apart from a script
+   calling it. It is therefore no drop and gets no ticket: the user confirms the exact path
+   in a NATIVE dialog (consent::Kind::Attach, default answer Cancel) before attach_drop
+   runs; every rule after that is the drop's. No dialog = nothing attached (fail closed). */
+#[tauri::command]
+async fn attach_typed(win: tauri::Window, v: State<'_, Vault>, note: String, path: String) -> Result<Attached, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    if path.trim().is_empty() {
+        return Err(DropErr::Empty.say());
+    }
+    let slot = consent::admit()?;
+    if !consent::ask(slot, win, consent::Kind::Attach, consent::attach_question(&path, &note)).await? {
+        return Err("attach cancelled".into());
+    }
+    let a = attach_drop(&root, &note, &[PathBuf::from(&path)]).map_err(|e| e.say())?;
+    index_attached(&v, &a);
     Ok(a)
 }
 
@@ -996,14 +1714,384 @@ async fn paste_image(
     })(), serde_json::json!({"b64": data.len()}))
 }
 
-/// S5: read a note off disk, "" when it is oversized (never part of the vault)
-fn read_capped(p: &Path) -> Option<String> {
-    let m = fs::symlink_metadata(p).ok()?;
-    if m.len() > index::MAX_NOTE_BYTES {
-        index::warn_oversized(p);
-        return None;
+/* #116 Audio recorder — the IPC half of audiorec.rs. audio_token hands the
+   per-page-load secret to its FIRST caller (the core recorder in ui/main.js, at
+   boot, before any plugin script); audio_rec_start / audio_rec_stop need it.
+   #136: the capture itself runs in the hidden recorder webview `rec-<window>`
+   (ui/recorder.html, audiorec.rs "EXCLUSIVE MIC"): the app window's gate denies
+   every capture request, so a plugin of the app page never receives a stream.
+     app window                         recorder webview (rec-<label>)
+     audio_rec_start(token) ─ builds ─> audio_rec_go       (gate connected + armed)
+            <──── ok / "<Error>: msg" ─ audio_rec_started  (getUserMedia + MediaRecorder)
+     audio_rec_stop(token, note, tm) ─> audio_rec_started returns (= stop)
+            <──────── base64 webm ───── audio_rec_data
+     -> mic off + webview destroyed -> save (audio_save rules) -> the embed
+   The recorder-side commands answer only a webview whose label is rec-<parent>
+   while <parent> has a session; a label is the webview's, not the caller's choice. */
+#[tauri::command]
+fn audio_token(win: tauri::WebviewWindow) -> Result<String, String> {
+    audiorec::token(win.label())
+}
+
+/// how long the app window waits for its recorder page: to start, and for the data after a stop
+const REC_START_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const REC_DATA_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// the recorder webview of app window `parent`: microphone off, webview gone, session dropped
+fn rec_close(app: &tauri::AppHandle, parent: &str) {
+    use tauri::Manager;
+    audiorec::sess_drop(parent);
+    if audiorec::indicator_on(parent) {
+        match app.get_webview_window(parent) {
+            Some(w) => rec_indicator(&w, false),
+            None => {
+                audiorec::indicator_set(parent, false);
+            }
+        }
     }
-    fs::read_to_string(p).ok()
+    if let Some(rw) = app.get_webview_window(&audiorec::rec_label(parent)) {
+        let _ = audiorec::mic_off(&rw); // reason: the webview is destroyed next either way
+        audiorec::rec_offscreen_drop(&rw);
+        if let Err(e) = rw.destroy() {
+            eprintln!("[audiorec] recorder webview not closed: {e}");
+        }
+    }
+}
+
+/* #295 (audit F-8) the recording indicator the page cannot hide: while app window <label>
+   records, its NATIVE window title starts with audiorec::REC_MARK ("● Recording — "). Chosen over
+   a tray icon / desktop notification because the app has neither (no tray-icon feature, no
+   notification plugin: adding one = a new dependency), while the title is what the window manager,
+   the taskbar and the window switcher show on both platforms and is set from Rust here.
+   - Linux (GTK): a notify::title handler on the GtkWindow re-applies the mark on EVERY title change,
+     synchronously, so the page's own setTitle (pushTitle, or a plugin's) cannot drop it; removed
+     with the mark when the recording ends (rec_close).
+   - macOS / other: no title-change hook in our code, so a thread re-applies the mark every
+     audiorec::REC_MARK_TICK while the recording lasts; macOS also shows its own system
+     microphone-in-use indicator (menu bar), which no app code can hide. */
+#[cfg(target_os = "linux")]
+thread_local! {
+    static REC_TITLE_HOOK: std::cell::RefCell<std::collections::HashMap<String, gtk::glib::SignalHandlerId>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(target_os = "linux")]
+fn rec_indicator(win: &tauri::WebviewWindow, on: bool) {
+    audiorec::indicator_set(win.label(), on);
+    let w2 = win.clone();
+    let r = win.run_on_main_thread(move || {
+        use gtk::glib::prelude::ObjectExt;
+        use gtk::prelude::GtkWindowExt;
+        let Ok(gw) = w2.gtk_window() else {
+            eprintln!("[audiorec] indicator: no GTK window for {}", w2.label());
+            return;
+        };
+        // devaccess: both marks in one fixed order (audiorec::title_with), so this hook and the
+        // camera hook (audiorec::cam_hook) always aim at the same title
+        let lab = w2.label().to_string();
+        let fix = move |gw: &gtk::ApplicationWindow, on: bool| {
+            let cur = gw.title().map(|t| t.to_string()).unwrap_or_default();
+            if let Some(t) = audiorec::title_with(&cur, on, audiorec::cam_on(&lab)) {
+                gw.set_title(&t);
+            }
+        };
+        let label = w2.label().to_string();
+        REC_TITLE_HOOK.with(|h| {
+            let mut h = h.borrow_mut();
+            if let Some(id) = h.remove(&label) {
+                gw.disconnect(id);
+            }
+            fix(&gw, on);
+            if on {
+                let id = gw.connect_notify_local(Some("title"), move |gw, _| fix(gw, true));
+                h.insert(label, id);
+            }
+        });
+        eprintln!("[audiorec] indicator {}: {}", w2.label(), if on { "on" } else { "off" });
+    });
+    if let Err(e) = r {
+        eprintln!("[audiorec] indicator not applied: {e}");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rec_indicator(win: &tauri::WebviewWindow, on: bool) {
+    let gen = audiorec::indicator_set(win.label(), on);
+    let fix = |w: &tauri::WebviewWindow, on: bool| {
+        if let Ok(cur) = w.title() {
+            if let Some(t) = audiorec::title_with(&cur, on, audiorec::cam_on(w.label())) {
+                let _ = w.set_title(&t); // reason: a window being destroyed takes its title with it
+            }
+        }
+    };
+    fix(win, on);
+    if let Some(gen) = gen {
+        let w = win.clone();
+        std::thread::spawn(move || {
+            while audiorec::indicator_live(w.label(), gen) {
+                fix(&w, true);
+                std::thread::sleep(audiorec::REC_MARK_TICK);
+            }
+            // a re-apply that raced the off: take the mark down again (unless a new recording runs)
+            if !audiorec::indicator_on(w.label()) {
+                fix(&w, false);
+            }
+        });
+    }
+    eprintln!("[audiorec] indicator {}: {}", win.label(), if on { "on" } else { "off" });
+}
+
+/// block (off the async runtime) on a hand-off from the recorder page
+async fn rec_recv<T: Send + 'static>(rx: std::sync::mpsc::Receiver<T>, wait: std::time::Duration) -> Option<T> {
+    tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(wait).ok()).await.ok().flatten()
+}
+
+/// start a recording: a fresh recorder webview, armed for ONE audio-only request; Ok once it records,
+/// Err("<DOMException name>: <message>") when it could not (the webview is closed again)
+#[tauri::command]
+async fn audio_rec_start(app: tauri::AppHandle, win: tauri::WebviewWindow, token: String) -> Result<(), String> {
+    use tauri::Manager;
+    let parent = win.label().to_string();
+    audiorec::authorized(&parent, &token)?;
+    if audiorec::is_rec(&parent) {
+        return Err("SecurityError: not an app window".into());
+    }
+    /* #295 (audit F-8): the decision is NATIVE. Settings › Security › Microphone off (or lockdown)
+       refuses before any dialog; otherwise EVERY start asks the user in the native consent
+       (Record / Cancel, default Cancel) and only Record mints the one-shot grant that
+       audiorec::start_check consumes below. A page script driving the core recorder gets the
+       dialog, never a silent recording. */
+    security::mic_check(security::mic_effective(&cfg_value())).inspect_err(|e| eprintln!("[audiorec] start refused: {e}"))?;
+    /* #295 follow-up: Microphone = always allow (app-wide, set only through the native Security
+       confirm) skips THIS question and nothing else: the token above, the setting re-read by
+       start_check below and the native recording indicator (rec_indicator after the recorder
+       runs) apply to every start alike. Lockdown has already turned it into off above. */
+    if security::mic_asks(security::mic_effective(&cfg_value())) {
+        let vault = cur_vault(&app.state::<Vault>()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let slot = consent::admit()?;
+        if !consent::ask(slot, win.as_ref().window(), consent::Kind::Mic, consent::mic_question(&vault)).await? {
+            eprintln!("[audiorec] start: cancelled in the native consent, nothing started");
+            return Err(audiorec::NO_GRANT.into());
+        }
+    } else {
+        eprintln!("[audiorec] start: Microphone = always allow, no per-start consent (token, setting and the recording indicator still apply)");
+    }
+    audiorec::grant(&parent, std::time::Instant::now());
+    // the setting is read AGAIN after the dialog (turned off / lockdown meanwhile = refused);
+    // the grant is consumed here, whatever the outcome
+    audiorec::start_check(&parent, &token, security::mic_check(security::mic_effective(&cfg_value())), std::time::Instant::now())?;
+    rec_close(&app, &parent);
+    let (gtx, grx) = std::sync::mpsc::channel();
+    let (stx, srx) = std::sync::mpsc::channel();
+    let (ptx, prx) = std::sync::mpsc::channel();
+    audiorec::sess_put(&parent, audiorec::Sess { gated: Some(grx), ready: false, started: Some(stx), stop_tx: Some(ptx), stop_rx: Some(prx), data: None });
+    audiorec::arm(&parent, &token, std::time::Instant::now())?;
+    let b = tauri::WebviewWindowBuilder::new(&app, audiorec::rec_label(&parent), tauri::WebviewUrl::App("recorder.html".into()))
+        .title("audio capture")
+        .focused(false)
+        .skip_taskbar(true)
+        .decorations(false)
+        .inner_size(1.0, 1.0);
+    // 06-W6-3: no download, ever. Without a handler WebView2 saves any `<a download>` / blob into
+    // %USERPROFILE%\Downloads with no consent and no vault rule (and there is no OS sandbox
+    // backstop on Windows); false on Requested cancels it.
+    #[cfg(windows)]
+    let b = b.on_download(|_, _| false);
+    #[cfg(not(target_os = "macos"))]
+    let b = b.visible(false);
+    // macOS: WKWebView never answers getUserMedia from a page in a hidden window, and there is no
+    // GTK box to embed it in (rec_offscreen is a no-op), so the recorder is a visible 1x1
+    // borderless, unfocused, always-on-top window in the screen corner
+    #[cfg(target_os = "macos")]
+    let b = b.visible(true).position(0.0, 0.0).always_on_top(true).shadow(false).resizable(false);
+    let built = b.build();
+    let rw = match built {
+        Ok(w) => w,
+        Err(e) => {
+            rec_close(&app, &parent);
+            return Err(format!("NotReadableError: the recorder could not start ({e})"));
+        }
+    };
+    audiorec::rec_offscreen(&rw, &win);
+    let lbl = rw.label().to_string();
+    let done = move || {
+        eprintln!("[audiorec] {lbl}: gate connected");
+        let _ = gtx.send(()); // reason: a recorder page that is already gone needs no signal
+    };
+    // 09-F1: on Windows the recorder page starts only once the WebView2 permission gate is in
+    #[cfg(windows)]
+    let done = {
+        let rw2 = rw.clone();
+        move || wv2perm::install_then(&rw2, done)
+    };
+    audiorec::install_then(&rw, done);
+    match rec_recv(srx, REC_START_WAIT).await {
+        Some(Ok(())) => {
+            eprintln!("[audiorec] recording in {}", rw.label());
+            rec_indicator(&win, true);
+            Ok(())
+        }
+        r => {
+            eprintln!("[audiorec] recorder start failed: {r:?}");
+            rec_close(&app, &parent);
+            Err(match r {
+                Some(Err(e)) => e,
+                _ => "NotReadableError: the recorder did not start".into(),
+            })
+        }
+    }
+}
+
+/// recorder page: wait until this webview's gate is connected (then its getUserMedia meets the gate)
+#[tauri::command]
+async fn audio_rec_go(win: tauri::WebviewWindow) -> Result<(), String> {
+    let parent = audiorec::parent_of(win.label()).ok_or("not allowed")?.to_string();
+    // a reload of the recorder page (recorder.js: media capture turned on after its first load) asks again
+    let rx = audiorec::with_sess(&parent, |s| s.map(|s| (s.gated.take(), s.ready))).ok_or("not allowed")?;
+    eprintln!("[audiorec] {}: page up, waiting for the gate", win.label());
+    match rx {
+        (_, true) => Ok(()),
+        (Some(rx), false) => {
+            rec_recv(rx, REC_START_WAIT).await.ok_or_else(|| "the microphone gate is not ready".to_string())?;
+            audiorec::with_sess(&parent, |s| {
+                if let Some(s) = s {
+                    s.ready = true;
+                }
+            });
+            eprintln!("[audiorec] {}: gate ready", win.label());
+            Ok(())
+        }
+        (None, false) => Err("not allowed".into()),
+    }
+}
+
+/// recorder page: a step of its start (the box log shows where a start stopped)
+#[tauri::command]
+fn audio_rec_log(win: tauri::WebviewWindow, m: String) -> Result<(), String> {
+    audiorec::parent_of(win.label()).ok_or("not allowed")?;
+    eprintln!("[audiorec] {}: page {}", win.label(), m.chars().take(160).collect::<String>());
+    Ok(())
+}
+
+/// recorder page: its start outcome; on ok this returns only when the app window stops the recording
+#[tauri::command]
+async fn audio_rec_started(win: tauri::WebviewWindow, ok: bool, err: String) -> Result<(), String> {
+    let parent = audiorec::parent_of(win.label()).ok_or("not allowed")?.to_string();
+    let (tx, stop) = audiorec::with_sess(&parent, |s| s.map(|s| (s.started.take(), s.stop_rx.take()))).ok_or("not allowed")?;
+    let tx = tx.ok_or("not allowed")?;
+    eprintln!("[audiorec] {}: started ok={ok} {}", win.label(), err.chars().take(120).collect::<String>());
+    let _ = tx.send(if ok { Ok(()) } else { Err(err.chars().take(300).collect()) }); // reason: a start that gave up already closes this webview
+    if ok {
+        if let Some(rx) = stop {
+            // no cap: a recording lasts until the user stops it (the app window closing drops the session)
+            let _ = tauri::async_runtime::spawn_blocking(move || rx.recv()).await;
+        }
+    }
+    Ok(())
+}
+
+/// recorder page: the finished recording (base64 webm, "" = nothing recorded)
+#[tauri::command]
+fn audio_rec_data(win: tauri::WebviewWindow, data: String) -> Result<(), String> {
+    let parent = audiorec::parent_of(win.label()).ok_or("not allowed")?.to_string();
+    let tx = audiorec::with_sess(&parent, |s| s.and_then(|s| s.data.take())).ok_or("not allowed")?;
+    eprintln!("[audiorec] {}: data {} b64 bytes", win.label(), data.len());
+    tx.send(data).map_err(|_| "the recording was not taken".to_string())
+}
+
+/// stop the recording of this app window: the recorder page hands its data over, its webview is
+/// closed (microphone off), the recording -> `Recording <ts>.webm` in the attachment folder of `note`
+/// ("" = no note open) and its embed; None = nothing was recorded
+#[tauri::command]
+async fn audio_rec_stop(app: tauri::AppHandle, win: tauri::WebviewWindow, token: String, note: String, tm: datefmt::Tm) -> Result<Option<pasteimg::Pasted>, String> {
+    use tauri::Manager;
+    let parent = win.label().to_string();
+    audiorec::authorized(&parent, &token)?;
+    let (dtx, drx) = std::sync::mpsc::channel();
+    let stop = audiorec::with_sess(&parent, |s| s.and_then(|s| {
+        s.data = Some(dtx);
+        s.stop_tx.take()
+    }));
+    let data = match stop {
+        Some(stop) => {
+            let _ = stop.send(()); // reason: a recorder page that already ended still sends its data
+            rec_recv(drx, REC_DATA_WAIT).await
+        }
+        None => None,
+    };
+    rec_close(&app, &parent);
+    let data = data.ok_or("the recorder sent no data")?;
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let v = app.state::<Vault>();
+    audio_save(&v, &note, &data, &tm).map(Some)
+}
+
+/// the recording (base64 webm) -> `Recording <ts>.webm` in the attachment folder of `note`
+fn audio_save(v: &Vault, note: &str, data: &str, tm: &datefmt::Tm) -> Result<pasteimg::Pasted, String> {
+    span_timed!("audio_save", (|| {
+        let root = cur_vault(v).ok_or("no vault open")?;
+        if data.len() as u64 > audiorec::MAX_REC_BYTES / 3 * 4 + 8 {
+            return Err(format!("the recording is over the {} MB limit", audiorec::MAX_REC_BYTES / 1048576));
+        }
+        let bytes = vaultfs::b64_decode(data).ok_or("the recording is not valid base64")?;
+        let st = pasteimg::stamp(tm).map_err(|e| e.say())?;
+        let (cfg, md) = pasteimg::app_cfg(&root);
+        let mut media: Vec<String> = v.index.lock().unwrap().images().to_vec();
+        // the audio / video files too (codeant M4 on #124): a `Recording <ts>.webm` in ANOTHER folder makes
+        // the bare-name embed ambiguous, so its name counts as taken (write_into then picks ` 1`, ` 2`, ...)
+        media.extend(canvasfs::media(&root));
+        let taken = |n: &str| media.iter().any(|p| p.rsplit('/').next() == Some(n));
+        let n = bytes.len();
+        let p = audiorec::save_owned(&root, Some(note), bytes, &st, &cfg, md, &taken)?;
+        eprintln!("[audiorec] {} bytes -> {}", n, p.path);
+        // audio files join the index with the ![[x.webm]] embed (#116); the image list stays images/pdf
+        Ok(p)
+    })(), serde_json::json!({"b64": data.len()}))
+}
+
+/// S5: read the file `p` off disk, None when it is oversized (never part of
+/// the vault). #250: through vaultfs with `p`'s directory as the root — the
+/// leaf is opened O_NOFOLLOW|O_NONBLOCK, must be a regular file by fstat on
+/// that fd, and the cap is checked on the fd. Vault callers use
+/// `read_capped_in(root, rel)`, which also walks every parent no-follow.
+fn read_capped(p: &Path) -> Option<String> {
+    read_capped_in(p.parent()?, Path::new(p.file_name()?))
+}
+
+/// #250: the vault file `rel` (note or config) through `vaultfs::read_string`
+/// with MAX_NOTE_BYTES on the opened fd. None: absent, refused (a symlink at
+/// any component, FIFO, device, directory), over the cap, or not UTF-8.
+fn read_capped_in(root: &Path, rel: &Path) -> Option<String> {
+    match vaultfs::read_string(root, rel, index::MAX_NOTE_BYTES) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::FileTooLarge {
+                index::warn_oversized(&root.join(rel));
+            }
+            None
+        }
+    }
+}
+
+/// #250 (audit F-3): a `.obsidian/*.json` (or other vault config file) for
+/// READING: vaultfs fd read, vaultfs::CFG_MAX on the fd. None = absent,
+/// refused or unreadable, which every caller treats as "the default".
+fn vcfg_read(root: &Path, rel: &str) -> Option<String> {
+    vaultfs::read_string(root, Path::new(rel), vaultfs::CFG_MAX).ok()
+}
+
+/// #250: the same for a read-MODIFY-WRITE. Absent = "" (the first write
+/// creates it); anything else that cannot be read (a symlinked or
+/// non-regular leaf or parent, over the cap, not UTF-8) is an Err, so the
+/// merge never overwrites a file it could not read.
+fn vcfg_read_rmw(root: &Path, rel: &str) -> Result<String, String> {
+    match vaultfs::read_string(root, Path::new(rel), vaultfs::CFG_MAX) {
+        Ok(s) => Ok(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("{rel}: {e} — refusing to overwrite it")),
+    }
 }
 
 // folder tree for the sidebar. vaultfs::walk_real_dirs never descends a
@@ -1036,6 +2124,30 @@ fn create_dir(v: State<Vault>, name: String) -> Result<(), String> {
     })
 }
 
+/* #579: the explorer's folder Move / Rename / Delete (ui fops*) moves or trashes every file of a folder through its
+   own command first; what is left is an EMPTY folder, and this removes it. rmdir only: a folder that still holds
+   anything (a hidden file, a type the explorer does not list) stays and the caller reports it. safe_rel refuses an
+   absolute path, "..", and any dot component (.obsidian, .trash, .opensidian); p_remove works from the held parent
+   fd with no symlink followed, and the leaf must be a real directory (a symlink or a file is refused). */
+fn remove_empty_dir_in(root: &Path, name: &str) -> Result<(), String> {
+    let rel = safe_rel(name).ok_or("invalid folder name")?;
+    let vfs = vaultfs::Vault::open(root).map_err(|e| e.to_string())?;
+    match vfs.p_stat(&rel) {
+        Ok(st) if st.kind == "folder" => {}
+        Ok(_) => return Err(format!("{name}: not a folder")),
+        Err(e) => return Err(format!("{name}: {e}")),
+    }
+    vfs.p_remove(&rel, true).map_err(|e| format!("{name}: {e}"))
+}
+
+#[tauri::command]
+fn remove_empty_dir(v: State<Vault>, name: String) -> Result<(), String> {
+    span_timed!("remove_empty_dir", {
+        let root = cur_vault(&v).ok_or("no vault open")?;
+        remove_empty_dir_in(&root, &name)
+    })
+}
+
 #[tauri::command]
 fn list_notes(v: State<Vault>, otel: Option<perf::Ctx>) -> Vec<String> {
     span_timed!(otel => "list_notes", cur_notes(&v))
@@ -1050,15 +2162,387 @@ fn list_images(v: State<Vault>, otel: Option<perf::Ctx>) -> Vec<String> {
     span_timed!(otel => "list_images", v.index.lock().unwrap().images().to_vec())
 }
 
+/// The quick switcher's file rows (FR-TYPES-11): every regular file of the vault
+/// that is neither a note ("x.md") nor a canvas (the switcher lists those
+/// already) — "Up.MD", "Data.base", "pic.png", "notes.txt" — vault paths, sorted.
+/// Dot entries are skipped, symlinks are never listed or followed, the walk is
+/// bounded (QS_FILES_MAX). Picking one opens its view, if the app has one.
+#[tauri::command]
+fn qs_files(v: State<Vault>) -> Vec<String> {
+    cur_vault(&v).map(|r| qs_files_in(&r)).unwrap_or_default()
+}
+
+const QS_FILES_MAX: usize = 20_000;
+fn qs_files_in(root: &Path) -> Vec<String> {
+    // read250: the walk goes through vaultfs (O_NOFOLLOW from the root fd, entries typed by fstatat:
+    // a symlink is neither dir nor file), never a path-based read_dir
+    let mut out = Vec::new();
+    vaultfs::walk_tree(root, vaultfs::MAX_WALK_DEPTH, |e, _| {
+        if out.len() >= QS_FILES_MAX {
+            return false;
+        }
+        let Some(n) = e.name.to_str() else { return false };   // FR-TYPES-16: not UTF-8 = never offered
+        if n.starts_with('.') {
+            return false;
+        }
+        let Some(ft) = e.ft else { return false };
+        if ft.is_dir() {
+            return true;
+        }
+        if ft.is_file() && !n.ends_with(".md") && !n.to_ascii_lowercase().ends_with(".canvas") {
+            if e.rel.to_str().is_some() {
+                out.push(vaultfs::rel_slash(&e.rel)); // '/'-separated on Windows too (no-op on unix)
+            }
+        }
+        false
+    });
+    out.sort();
+    out
+}
+
 /// canvas-core: the Canvas core plugin's file I/O (canvasfs.rs) — `.canvas`
 /// files only, vault-confined, and NOT gated on plugin trust: Canvas is an
 /// app feature, so it works in restricted mode like notes do.
 #[tauri::command]
 fn canvas_io(v: State<Vault>, op: String, path: Option<String>, data: Option<String>, otel: Option<perf::Ctx>) -> Result<serde_json::Value, String> {
     let root = cur_vault(&v).ok_or("no vault open")?;
-    span_timed!(otel => "canvas_io", canvasfs::op(&root, &op, path.as_deref().unwrap_or(""), data.as_deref()))
+    // File recovery (FR-TYPES-12): a .canvas has history like a note — opening it is
+    // its baseline (the canvas view calls filehist_opened), an app write is an own save
+    // (captured BEFORE + AFTER, as notes). canvas_io "read" is NOT a baseline: the link
+    // graph and embeds read every canvas without the user opening it.
+    let hrel = path.as_deref().filter(|p| p.to_ascii_lowercase().ends_with(".canvas")).map(PathBuf::from);
+    if let (Some(rel), "write") = (&hrel, op.as_str()) {
+        FILEHIST.pre_write(&root, &hist_locate, rel);
+    }
+    let r = span_timed!(otel => "canvas_io", canvasfs::op(&root, &op, path.as_deref().unwrap_or(""), data.as_deref()));
+    match (&hrel, op.as_str(), &r) {
+        (Some(rel), "write", Ok(_)) => FILEHIST.own_save(&root, &hist_locate, rel),
+        _ => {}
+    }
+    // issue #31: a canvas renamed / moved takes its bookmarks along (stock FINDINGS rename); a trash
+    // (delete) leaves them, stale, as stock does (D5)
+    if let (true, Ok(_), Some(from), Some(to)) = (op == "rename", &r, path.as_deref(), data.as_deref()) {
+        rename_bookmark_path_in(&root, from, to);
+    }
+    r
 }
 
+
+/// goal excal-core: the Excalidraw core plugin's file I/O for plain `.excalidraw` drawings
+/// (canvasfs::excal_op) — `.excalidraw` leaves only, vault-confined, read / write-existing /
+/// create-new, plus export = a NEW .png / .svg (canvasfs::export, goal excal-export);
+/// NOT gated on plugin trust (an app feature, same class as canvas_io).
+/// `.excalidraw.md` drawings are notes: read_note / write_note.
+#[tauri::command]
+fn excal_io(v: State<Vault>, op: String, path: Option<String>, data: Option<String>) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let r = canvasfs::excal_op(&root, &op, path.as_deref().unwrap_or(""), data.as_deref());
+    // goal excal-export (#606): an exported image joins the image index at once, so the
+    // explorer (list_images) lists it and embeds resolve it without a re-walk
+    if let (true, Ok(serde_json::Value::String(p))) = (op == "export", &r) {
+        v.index.lock().unwrap().learn_image(p);
+    }
+    r
+}
+/// Bases P2 (SPEC §4.3): parse a `.base` and hand out a handle; with `handle` the file is
+/// re-read into that handle (D-5 external reapply: same handle, view and scroll). Vault IO
+/// lives in basescmd.rs (vaultfs only); the engine in bases/ stays pure.
+/// goal bases-p2b perf: with `from`/`to` (a fresh open, not a reapply) the first window of the
+/// view is answered in the SAME call as `q` (one IPC round trip before first rows instead of
+/// two); a query failure lands as `q.qerr`, the UI then asks bases_query as before.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn bases_open(v: State<Vault>, path: String, handle: Option<u64>, view: Option<String>, from: Option<usize>, to: Option<usize>, tz: Option<String>) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let mut j = basescmd::open(&root, &path, handle)?;
+    if let (Some(from), Some(to), true) = (from, to, j["error"].is_null()) {
+        let h = j["handle"].as_u64().unwrap_or(0);
+        j["q"] = match bases_window(&root, h, view.as_deref(), None, from, to, None, tz.as_deref(), true) {
+            Ok(q) => q,
+            Err(e) => serde_json::json!({ "qerr": e }),
+        };
+    }
+    Ok(j)
+}
+
+/// Bases P5 (BASES-UI-32 / FMT-43): a handle on the `nth` (0-based) ```base fence of the note
+/// `path` (live preview / reading embed). With `handle` the fence is re-read into it (the note
+/// changed). Same first-window shortcut as bases_open; `this` = the host note (SEM-19).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn bases_open_src(v: State<Vault>, path: String, nth: usize, handle: Option<u64>, view: Option<String>, from: Option<usize>, to: Option<usize>, tz: Option<String>) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let mut j = basescmd::open_src(&root, &path, nth, handle)?;
+    if let (Some(from), Some(to), true) = (from, to, j["error"].is_null()) {
+        let h = j["handle"].as_u64().unwrap_or(0);
+        j["q"] = match bases_window(&root, h, view.as_deref(), None, from, to, None, tz.as_deref(), true) {
+            Ok(q) => q,
+            Err(e) => serde_json::json!({ "qerr": e }),
+        };
+    }
+    Ok(j)
+}
+
+/// Bases P2 (SPEC §4.3, §4.6): one window `lines[from..to]` of a view's rendered rows (cell
+/// models, never raw HTML). `fresh` rescans the vault first (open / vault-changed); a scroll
+/// passes false and is answered from the cached result. `tz` = the UI's IANA zone.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn bases_query(v: State<Vault>, handle: u64, view: Option<String>, this: Option<String>, from: usize, to: usize, search: Option<String>, tz: Option<String>, fresh: Option<bool>) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    bases_window(&root, handle, view.as_deref(), this.as_deref(), from, to, search.as_deref(), tz.as_deref(), fresh.unwrap_or(false))
+}
+
+/// bases_query and bases_open's first window: one window of a view (census probe on fresh).
+#[allow(clippy::too_many_arguments)]
+fn bases_window(root: &Path, handle: u64, view: Option<&str>, this: Option<&str>, from: usize, to: usize, search: Option<&str>, tz: Option<&str>, fresh: bool) -> Result<serde_json::Value, String> {
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
+    let r = basescmd::query(root, &basescmd::Ask {
+        handle,
+        view,
+        this,
+        from,
+        to,
+        search: search.unwrap_or(""),
+        tz: tz.unwrap_or("UTC"),
+        fresh,
+        now_ms,
+        remote_ok: basesnet::allowed(&cfg_value(), &plugins::trust_key(root)),
+    });
+    if fresh && census::on() {
+        // harness probe (baseslive): every fresh (open / live) query, its snapshot generation and count
+        match &r {
+            Ok(j) => eprintln!("[bases] query fresh h={handle} gen={} count={}", j["gen"], j["count"]),
+            Err(e) => eprintln!("[bases] query fresh h={handle} err={e}"),
+        }
+    }
+    r
+}
+
+/// Bases P2 (SPEC §4.7 warm index, goal bases-p2b): build the parsed table of the vault snapshot
+/// at idle (plugin load / after a vault change), so opening a base does not pay it. `rescan` walks
+/// the vault first. Reads only what bases_query reads (vaultfs, basescmd).
+#[tauri::command]
+fn bases_warm(v: State<Vault>, tz: Option<String>, rescan: Option<bool>) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
+    Ok(basescmd::warm(&root, tz.as_deref().unwrap_or("UTC"), now_ms, rescan.unwrap_or(false)))
+}
+
+/// Bases P2 (D-1): may Bases load remote images in the open vault? `granted` = the per-vault
+/// grant (basesnet, bound to the folder identity); `allowed` = grant AND Settings › Security
+/// "Load external resources" (forced off by offline mode and lockdown). No vault file is read.
+#[tauri::command]
+fn bases_net_get(v: State<Vault>) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let (cfg, key) = (cfg_value(), plugins::trust_key(&root));
+    Ok(serde_json::json!({
+        "granted": basesnet::granted(&cfg, &key),
+        "allowed": basesnet::allowed(&cfg, &key),
+        "remoteMedia": security::effective(&cfg).sec.remote_media,
+    }))
+}
+
+/// Bases P2 (D-1): the ONE writer of the grant. on = true asks the native question first
+/// (consent::Kind::BasesNet; Keep blocked / closed / any failure = nothing written, Ok(false));
+/// on = false clears it without asking. Returns the grant as it is afterwards.
+#[tauri::command]
+async fn bases_net_set(win: tauri::Window, v: State<'_, Vault>, on: bool) -> Result<bool, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let key = plugins::trust_key(&root);
+    if !on {
+        cfg_update(&[basesnet::op(&key, false)?]);
+        eprintln!("[bases] remote content off");
+        return Ok(false);
+    }
+    if basesnet::granted(&cfg_value(), &key) {
+        return Ok(true);
+    }
+    let op = basesnet::op(&key, true)?; // no identity: refused before anything is asked
+    let slot = consent::admit()?;
+    if !consent::ask(slot, win, consent::Kind::BasesNet, consent::bases_net_question(&key.path)).await? {
+        return Ok(false);
+    }
+    cfg_update(&[op]);
+    eprintln!("[bases] remote content on");
+    Ok(basesnet::granted(&cfg_value(), &key))
+}
+
+/// Bases P2 (BASES-UI-5): every `.base` of the open vault (explorer BASE rows, quick switcher).
+#[tauri::command]
+fn bases_list(v: State<Vault>) -> Result<Vec<String>, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    Ok(basescmd::list(&root))
+}
+
+/// Bases P2 (BASES-UI-1..4): a new empty `Untitled[ N].base` in `folder` ("" = vault root), O_EXCL
+/// through vaultfs (never an overwrite); returns its vault path.
+#[tauri::command]
+fn bases_create(v: State<Vault>, folder: Option<String>) -> Result<String, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    basescmd::create(&root, folder.as_deref().unwrap_or(""))
+}
+
+/// Bases P3 (SPEC §4.3, D-3, D-5): one toolbar write of the open base (an op object or a list
+/// of them), applied by the span writer to the file's CURRENT bytes and written through
+/// vaultfs::write_atomic; answers {bytesWritten, refused, dropped, error, def}.
+#[tauri::command]
+fn bases_edit(v: State<Vault>, handle: u64, op: serde_json::Value) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    basescmd::edit::edit(&root, handle, &op)
+}
+
+/// Bases P3 (BASES-UI-11, FMT-44/45): the filter editor rows of All views + the view at `index`.
+#[tauri::command]
+fn bases_filter_rows(v: State<Vault>, handle: u64, index: usize) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    basescmd::edit::filter_rows(&root, handle, index)
+}
+
+/// Bases P3 (BASES-UI-11): the filter row `</>` toggle — row -> expression / expression -> row. Reads types.json only.
+#[tauri::command]
+fn bases_filter_convert(v: State<Vault>, item: serde_json::Value) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    basescmd::edit::filter_convert(&root, &item)
+}
+
+/// Bases P3 (BASES-UI-42): the formula editor's validity line (parse only, nothing evaluated or written).
+#[tauri::command]
+fn bases_formula_check(expr: String) -> serde_json::Value {
+    basescmd::edit::formula_check(&expr)
+}
+
+/// Bases P3 (BASES-UI-8..12, 55): what the toolbar menus of view `view` show — the file's tree,
+/// the pickers' properties {id, name, type} and the Manual group rows {label, key, count}. Reads only.
+#[tauri::command]
+fn bases_view_conf(v: State<Vault>, handle: u64, view: Option<String>, tz: Option<String>) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
+    basescmd::edit::conf(&root, handle, view.as_deref(), tz.as_deref().unwrap_or("UTC"), now_ms)
+}
+
+/// Bases P3 (BASES-FMT-38 / UI-19): the Summarize… list of a column with each applicable
+/// built-in summary's live value over the view's rows (thousands separators). Reads only.
+#[tauri::command]
+fn bases_summary_preview(v: State<Vault>, handle: u64, view: Option<String>, col: String, tz: Option<String>) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
+    basescmd::edit::summary_preview(&root, handle, view.as_deref(), &col, tz.as_deref().unwrap_or("UTC"), now_ms)
+}
+
+/// Bases P3 (BASES-UI-13): the view's rows as CSV (Export CSV…) or, with `tsv`, as TSV (Copy).
+#[tauri::command]
+fn bases_csv(v: State<Vault>, handle: u64, view: Option<String>, search: Option<String>, tz: Option<String>, tsv: Option<bool>) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
+    let a = basescmd::Ask {
+        handle,
+        view: view.as_deref(),
+        this: None,
+        from: 0,
+        to: 0,
+        search: search.as_deref().unwrap_or(""),
+        tz: tz.as_deref().unwrap_or("UTC"),
+        fresh: false,
+        now_ms,
+        remote_ok: false,
+    };
+    basescmd::edit::csv(&root, &a, tsv.unwrap_or(false))
+}
+
+/// Bases P3 (BASES-UI-13): Export CSV… — the view's rows (search applied) as CSV, written where
+/// the native Save dialog says (the dialog is the consent to write exactly that file; cancel =
+/// Ok(None), nothing written). In the vault through vaultfs::write_atomic, outside it through
+/// pdfsave::write_atomic_outside, decided on canonical paths (pdfsave::save_dest).
+#[tauri::command]
+async fn bases_csv_export(app: tauri::AppHandle, win: tauri::Window, handle: u64, view: Option<String>, search: Option<String>, tz: Option<String>) -> Result<Option<String>, String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+        let v = app.state::<Vault>();
+        let root = cur_vault(&v).ok_or("no vault open")?;
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
+        let a = basescmd::Ask { handle, view: view.as_deref(), this: None, from: 0, to: 0, search: search.as_deref().unwrap_or(""), tz: tz.as_deref().unwrap_or("UTC"), fresh: false, now_ms, remote_ok: false };
+        let j = basescmd::edit::csv(&root, &a, false)?;
+        let text = j["text"].as_str().unwrap_or("").to_string();
+        let stem = j["base"].as_str().unwrap_or("export").to_string();
+        let lang = ui_lang();
+        let title = i18n::tr(lang, "bases-export-csv-title", &[]);
+        let accept = i18n::tr(lang, "bases-export-csv-save", &[]);
+        let dir = pdfsave::downloads_dir(app.path());
+        let Some(chosen) = pdfsave::save_dialog(&win, &title, &accept, &dir, &format!("{stem}.csv"))? else { return Ok(None) };
+        let saved = match pdfsave::save_dest(&root, &chosen).map_err(|e| e.to_string())? {
+            pdfsave::SaveDest::InVault(rel) => {
+                vaultfs::write_atomic(&root, &rel, text.as_bytes()).map_err(|e| e.to_string())?;
+                vaultfs::rel_slash(&rel)
+            }
+            pdfsave::SaveDest::Outside(out) => {
+                pdfsave::write_atomic_outside(&out, text.as_bytes()).map_err(|e| e.to_string())?;
+                out.to_string_lossy().into_owned()
+            }
+        };
+        Ok(Some(saved))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Bases P3 (D-6, BASES-SEM-31): without `name` the New popover's plan {folder, content};
+/// with `name` (the user confirmed) the note is created O_EXCL and {path} returned.
+/// `column` = `{"v": value}`: a Kanban column create (SEM-30, goal bases-p5a).
+#[tauri::command]
+fn bases_new_item(v: State<Vault>, handle: u64, index: usize, name: Option<String>, fallback: Option<String>, column: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    basescmd::edit::new_item(&root, handle, index, name.as_deref(), fallback.as_deref().unwrap_or(""), column.as_ref())
+}
+
+/// Bases P2: the leaf showing a base closed — drop its handle and cached result.
+#[tauri::command]
+fn bases_close(handle: u64) {
+    basescmd::close(handle)
+}
+
+/// goal excal-core: is "Allow network access" on for the open vault? Only the app-side grant
+/// (excalnet::granted, bound to the folder's identity) counts; no vault file is read.
+#[tauri::command]
+fn excal_net_get(v: State<Vault>) -> Result<bool, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    Ok(excalnet::granted(&cfg_value(), &plugins::trust_key(&root)))
+}
+
+/// goal excal-core: the ONE writer of the grant. on = true asks the native question first
+/// (consent::Kind::ExcalNet; Keep offline / closed / any failure = nothing written, Ok(false));
+/// on = false clears it without asking. Returns the grant as it is afterwards.
+#[tauri::command]
+async fn excal_net_set(win: tauri::Window, v: State<'_, Vault>, on: bool) -> Result<bool, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let key = plugins::trust_key(&root);
+    if !on {
+        cfg_update(&[excalnet::op(&key, false)?]);
+        eprintln!("[excalidraw] network access off");
+        return Ok(false);
+    }
+    if excalnet::granted(&cfg_value(), &key) {
+        return Ok(true);
+    }
+    let op = excalnet::op(&key, true)?; // no identity: refused before anything is asked
+    let slot = consent::admit()?;
+    if !consent::ask(slot, win, consent::Kind::ExcalNet, consent::excal_net_question(&key.path)).await? {
+        return Ok(false);
+    }
+    cfg_update(&[op]);
+    eprintln!("[excalidraw] network access on");
+    Ok(excalnet::granted(&cfg_value(), &key))
+}
+/// goal excal-export (#606): the bytes of ONE bundled Excalidraw font (vendor/excalidraw/fonts/<Family>/<file>.woff2,
+/// canvasfs::font_asset), for the SVG export, which inlines the fonts a drawing uses as data: URLs. The page's CSP
+/// (connect-src ipc: only) blocks upstream's fetch of its own font files, so the export used to fall back to a
+/// font URL. Read-only, the app's own embedded assets only (never a vault or disk path), no network.
+#[tauri::command]
+fn excal_font(app: tauri::AppHandle, path: String) -> Result<tauri::ipc::Response, String> {
+    let key = canvasfs::font_asset(&path)?;
+    let a = app.asset_resolver().get(key).ok_or_else(|| format!("ENOENT: no bundled font, excalidraw font '{path}'"))?;
+    Ok(tauri::ipc::Response::new(a.bytes().to_vec()))
+}
 /// canvas_attach (canvasfs::attach): a NEW png/jpg/jpeg/gif/webp file in the
 /// vault from base64 bytes — export as image, pasted images. Vault-confined,
 /// create-new only, NOT gated on plugin trust (same class as canvas_io).
@@ -1072,28 +2556,130 @@ fn canvas_attach(v: State<Vault>, path: String, data_b64: String, otel: Option<p
 fn read_note(v: State<Vault>, name: String, otel: Option<perf::Ctx>) -> String {
     span_timed!(otel =>
         "read_note",
-        note_path(&v, &name, false)
-            .and_then(|p| read_capped(&p))
+        cur_vault(&v)
+            .zip(note_rel(&name))
+            .and_then(|(root, rel)| read_capped_in(&root, &rel))
             .unwrap_or_default()
     )
 }
 
 // F1 (dataloss-audit): the Result is the product. A save that did not land
 // MUST reach the UI — a swallowed ENOSPC/EROFS costs every edit of a session.
+/* #128: OFF the main thread. A sync command runs on the GTK main thread — the
+   thread that also dispatches input to the webview — and a save is O(note):
+   fsync + an Index::upsert that reparses the whole note (5000 lines: p95 30 ms).
+   A checkbox click landing while an autosave was in flight queued behind it
+   (task_toggle queue_ms p95 32 ms, max 47). Now the body runs on the blocking
+   pool. Ordering is unchanged: the UI serialises a group's saves (g.saveQ) and
+   awaits each result, the quit flush awaits every write in flight, the vault
+   root is a OnceLock (a switch is refused) and the index mutex is taken before
+   the bytes go down, exactly as before. */
 #[tauri::command]
-fn write_note(v: State<Vault>, name: String, content: String, otel: Option<perf::Ctx>) -> Result<(), String> {
-    let bytes = content.len();
-    span_timed!(otel => "write_note", write_note_inner(&v, &name, &content), serde_json::json!({"bytes": bytes}))
+async fn write_note(app: tauri::AppHandle, name: String, content: String, expect: Option<String>, otel: Option<perf::Ctx>) -> Result<WriteRes, String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let v = app.state::<Vault>();
+        let bytes = content.len();
+        span_timed!(otel => "write_note", write_note_inner(&v, &name, &content, expect.as_deref()), serde_json::json!({
+            "bytes": bytes,
+            // as-unlinked: cumulative lock waits behind an unlinked-mentions scan
+            "unlinked_waits": UNLINKED_WAITS.load(std::sync::atomic::Ordering::SeqCst),
+            "unlinked_wait_us": UNLINKED_WAIT_US.load(std::sync::atomic::Ordering::SeqCst),
+            // #474 autosave: journal entries the file history cloned so far (running total; a save clones none)
+            "fh_cloned": history::ENTRIES_CLONED.load(std::sync::atomic::Ordering::Relaxed)
+        })).map(|stamp| write_res(stamp, &content))
+    })
+    .await
+    .map_err(|e| format!("write_note: {e}"))?
 }
 
-fn write_note_inner(v: &Vault, name: &str, content: &str) -> Result<(), String> {
+/* pf-save: the R11.3 save check used to read the WHOLE note back over IPC before
+   every autosave (read_note: n bytes to the UI + two LF normalisations + a
+   compare), only to learn that the disk still held the bytes this tab wrote.
+   write_note now returns the file's stamp (note_stamp: inode/size/mtime/ctime)
+   and takes it back as `expect`: under the index lock, a disk that still has
+   that stamp is written straight away (O(1) check); any other disk refuses with
+   STALE and the UI takes the full read + merge path, exactly as before. */
+const STALE: &str = "stale";
+
+/* as-encode (#474): the save result = the stamp above + the UTF-8 size of the bytes that went down.
+   The UI used to learn that size by TextEncoder-encoding the whole note on the main thread after
+   every autosave (O(note) per save, only to publish the census [svq:n,bytes]); the backend has it
+   for free: a Rust String is UTF-8 and `content.as_bytes()` is exactly what write_atomic wrote. */
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct WriteRes {
+    stamp: String,
+    bytes: usize,
+}
+
+fn write_res(stamp: String, content: &str) -> WriteRes {
+    WriteRes { stamp, bytes: content.len() }
+}
+
+fn note_stamp(root: &Path, name: &str) -> Option<String> {
+    let frel = note_rel(name)?;
+    vaultfs::Vault::open(root).and_then(|v| v.note_stamp(&frel)).ok()
+}
+
+fn write_note_inner(v: &Vault, name: &str, content: &str, expect: Option<&str>) -> Result<String, String> {
     let root = cur_vault(v).ok_or("no vault open")?;
     vault_hook("write_note:pre_lock");
     write_delay();
     // R11: lock BEFORE the write — the watcher reads+compares under this
     // lock, so it never sees our bytes on disk without them in the index
+    let held = UNLINKED_HOLD.load(std::sync::atomic::Ordering::SeqCst);
+    let t = std::time::Instant::now();
     let mut ix = v.index.lock().unwrap();
-    write_note_in(&root, &mut ix, name, content)
+    if held {
+        UNLINKED_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        UNLINKED_WAIT_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+    write_note_expect(&root, &mut ix, name, content, expect)
+}
+
+/// pf-save: write_note_in behind the optional stamp precondition; Ok = the new stamp ("" if it cannot be read)
+fn write_note_expect(root: &Path, ix: &mut Index, name: &str, content: &str, expect: Option<&str>) -> Result<String, String> {
+    if let Some(x) = expect {
+        if note_stamp(root, name).as_deref() != Some(x) {
+            return Err(STALE.into());
+        }
+    }
+    write_note_in(root, ix, name, content)?;
+    Ok(note_stamp(root, name).unwrap_or_default())
+}
+
+/* Bases P4 (D-4, BASES-SEM-17/39): the bases_cell write. The JS side computes the new note
+   text with ui/props-model.js commit() (ONE frontmatter writer: only the edited entry's bytes
+   change) from the text it read at commit; this writes it only if the disk still holds exactly
+   that text (byte compare under the index lock, so the watcher and the editor's saves are
+   ordered with it). Any other disk -> Err("conflict") and nothing is written; the UI re-reads
+   and asks keep mine / take theirs. content == expect -> 0 bytes, no write at all (SEM-39). */
+const CELL_CONFLICT: &str = "conflict";
+
+fn bases_cell_in(root: &Path, ix: &mut Index, name: &str, expect: &str, content: &str) -> Result<serde_json::Value, String> {
+    let rel = note_rel(name).ok_or("invalid name")?;
+    let disk = read_capped_in(root, &rel);
+    if disk.as_deref() != Some(expect) {
+        return Err(CELL_CONFLICT.into());
+    }
+    if content == expect {
+        return Ok(serde_json::json!({ "bytes": 0, "stamp": note_stamp(root, name).unwrap_or_default() }));
+    }
+    write_note_in(root, ix, name, content)?;
+    Ok(serde_json::json!({ "bytes": content.len(), "stamp": note_stamp(root, name).unwrap_or_default() }))
+}
+
+#[tauri::command]
+async fn bases_cell(app: tauri::AppHandle, name: String, expect: String, content: String) -> Result<serde_json::Value, String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let v = app.state::<Vault>();
+        let root = cur_vault(&v).ok_or("no vault open")?;
+        let mut ix = v.index.lock().unwrap();
+        bases_cell_in(&root, &mut ix, &name, &expect, &content)
+    })
+    .await
+    .map_err(|e| format!("bases_cell: {e}"))?
 }
 
 /* tab-dataloss test hook: OPENSIDIAN_WRITE_DELAY_MS makes every note write a SLOW
@@ -1114,6 +2700,12 @@ fn write_delay() {
    error path are testable without Tauri. Every failure is RETURNED (F1) and
    the index is upserted only after the bytes are on disk (index == disk). */
 fn write_note_in(root: &Path, ix: &mut Index, name: &str, content: &str) -> Result<(), String> {
+    write_note_in_by(root, ix, name, content, None)
+}
+
+/// [`write_note_in`] for a writer other than the editor: `by` = `agent:<name>` for a
+/// direct agent write, so File recovery records (and shows) who wrote it
+pub(crate) fn write_note_in_by(root: &Path, ix: &mut Index, name: &str, content: &str, by: Option<&str>) -> Result<(), String> {
     let rel = safe_rel(name).ok_or("invalid name")?;
     let frel = note_rel(name).ok_or("invalid name")?;
     // F3 + audit #2/#4: durable replace through the vault dir fd — parents
@@ -1121,10 +2713,17 @@ fn write_note_in(root: &Path, ix: &mut Index, name: &str, content: &str) -> Resu
     // parent is refused), a RANDOM O_EXCL sibling temp (a planted `X.md.tmp`
     // symlink is never opened), fsync, renameat in the same parent fd.
     // Failure leaves the OLD file intact.
+    // File recovery: an external change still waiting for its interval is
+    // snapshotted before it is overwritten (filehist.rs pre_write)
+    FILEHIST.pre_write(root, &hist_locate, &frel);
     vaultfs::write_atomic(root, &frel, content.as_bytes()).map_err(|e| e.to_string())?;
+    match by {
+        Some(b) => FILEHIST.agent_save(root, &hist_locate, &frel, b),
+        None => FILEHIST.own_save(root, &hist_locate, &frel),
+    }
     // index == disk: reparse this note, patch its outgoing edges
     // (a NEW key triggers a full in-memory edge rebuild inside upsert)
-    ix.upsert(&rel.display().to_string(), content);
+    ix.upsert(&vaultfs::rel_slash(&rel), content);
     Ok(())
 }
 
@@ -1163,6 +2762,11 @@ fn create_note(v: State<Vault>, name: String, content: Option<String>, otel: Opt
 }
 
 fn create_note_in(root: &Path, ix: &mut Index, name: &str, content: &str) -> Result<(), String> {
+    create_note_in_by(root, ix, name, content, None)
+}
+
+/// [`create_note_in`] with the writer (see [`write_note_in_by`])
+pub(crate) fn create_note_in_by(root: &Path, ix: &mut Index, name: &str, content: &str, by: Option<&str>) -> Result<(), String> {
     use std::io::Write;
     let rel = safe_rel(name).ok_or("invalid name")?;
     let frel = note_rel(name).ok_or("invalid name")?;
@@ -1174,7 +2778,11 @@ fn create_note_in(root: &Path, ix: &mut Index, name: &str, content: &str) -> Res
         })?;
     f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())?;
-    ix.upsert(&rel.display().to_string(), content);
+    match by {
+        Some(b) => FILEHIST.agent_save(root, &hist_locate, &frel, b),
+        None => FILEHIST.own_save(root, &hist_locate, &frel),
+    }
+    ix.upsert(&vaultfs::rel_slash(&rel), content);
     Ok(())
 }
 
@@ -1220,7 +2828,7 @@ fn move_note_in(root: &Path, ix: &mut Index, old: &str, new: &str) -> Result<(us
     // LATER: file watcher) gets its [[old]] links rewritten too. One walk per
     // rename — the hot paths (search/graph/backlinks) stay disk-free.
     *ix = Index::build(root);
-    let (okey, nkey) = (orel.display().to_string(), nrel.display().to_string());
+    let (okey, nkey) = (vaultfs::rel_slash(&orel), vaultfs::rel_slash(&nrel));
     // counted BEFORE the move, off the freshly-resynced index
     let radius = ix.rename_blast(&okey, &nkey);
     // audit #6: claim (O_EXCL|O_NOFOLLOW) + renameat, both relative to parent
@@ -1236,9 +2844,12 @@ fn move_note_in(root: &Path, ix: &mut Index, old: &str, new: &str) -> Result<(us
                 e.to_string()
             }
         })?;
+    // File recovery: journaled after the move is a fact on disk; the new
+    // path gets no visible row from it (stock A11)
+    FILEHIST.renamed(root, &hist_locate, &ofr, &nfr);
     // index==disk invariant: if the key is somehow missing, seed it from the
     // moved file rather than dropping the note
-    let fallback = if ix.content(&okey).is_none() { fs::read_to_string(&np).ok() } else { None };
+    let fallback = if ix.content(&okey).is_none() { read_capped_in(root, &nfr) } else { None };
     ix.move_key(&okey, &nkey, fallback);
     // R9.8: the note's name changed, so its BOOKMARK follows it — here, after
     // the rename is a fact on disk, and never before: everything above this
@@ -1256,8 +2867,8 @@ fn move_note_in(root: &Path, ix: &mut Index, old: &str, new: &str) -> Result<(us
    preserving alias, #anchor and embed form (index::rewrite_links). Returns
    how many files were written. Never called without the user's answer. */
 fn update_links_in(root: &Path, ix: &mut Index, old: &str, new: &str) -> usize {
-    let okey = safe_rel(old).map(|p| p.display().to_string()).unwrap_or_default();
-    let nkey = safe_rel(new).map(|p| p.display().to_string()).unwrap_or_default();
+    let okey = safe_rel(old).map(|p| vaultfs::rel_slash(&p)).unwrap_or_default();
+    let nkey = safe_rel(new).map(|p| vaultfs::rel_slash(&p)).unwrap_or_default();
     let mut wrote = 0;
     let Ok(vfs) = vaultfs::Vault::open(root) else { return 0 };
     for (n, c) in ix.rewrite_to(&okey, &nkey) {
@@ -1266,7 +2877,12 @@ fn update_links_in(root: &Path, ix: &mut Index, old: &str, new: &str) -> usize {
         // swapped parent are skipped); the write itself is the fd-relative
         // atomic replace, which refuses the same things again at write time.
         let Some(frel) = note_rel(&n) else { continue };
-        if vfs.is_file(&frel) && vfs.write_atomic(&frel, c.as_bytes(), false).is_ok() {
+        if !vfs.is_file(&frel) {
+            continue;
+        }
+        FILEHIST.pre_write(root, &hist_locate, &frel);
+        if vfs.write_atomic(&frel, c.as_bytes(), false).is_ok() {
+            FILEHIST.own_save(root, &hist_locate, &frel);
             wrote += 1;
         }
     }
@@ -1303,6 +2919,109 @@ fn update_links(v: State<Vault>, old: String, new: String, otel: Option<perf::Ct
     Ok(span_timed!(otel => "update_links", update_links_in(&root, &mut ix, &old, &new)))
 }
 
+/* #485: move / rename ONE non-note file (filemove.rs): the File explorer's drag, "Move file to...", the palette
+   move and "Rename..." on an image, PDF, audio, video, .base, .json, ... The link rewrite follows the vault's
+   alwaysUpdateLinks + newLinkFormat and runs in the same call (computed before the move, undone if a write
+   fails). Ok(notes rewritten). */
+#[tauri::command]
+fn move_file(v: State<Vault>, old: String, new: String) -> Result<usize, String> {
+    span_timed!("move_file", (|| {
+        let root = cur_vault(&v).ok_or("no vault open")?;
+        let mut ix = v.index.lock().unwrap();
+        let (update, fmt) = (link_consent_in(&root), filemove::link_format_in(&root));
+        filemove::move_file_in(&root, &mut ix, &old, &new, update, &fmt)
+    })())
+}
+
+/// #485: the explorer rows "Detect all file extensions" adds (filemove::extra_files_in)
+#[tauri::command]
+fn tree_extra_files(v: State<Vault>) -> Vec<String> {
+    cur_vault(&v).map(|r| filemove::extra_files_in(&r)).unwrap_or_default()
+}
+
+/* #626 explorer sort: [vault path, modified ms, created ms] for every listed file, so the explorer can order
+   its rows by Modified / Created time (filemove::file_times_in: the vault_files walk, read-only lstat). One
+   batch call per tree change, never one per row. */
+#[tauri::command]
+fn explorer_times(v: State<Vault>) -> Vec<(String, f64, f64)> {
+    span_timed!("explorer_times", cur_vault(&v).map(|r| filemove::file_times_in(&r)).unwrap_or_default())
+}
+
+/* #611: "Make a copy" on a file row of ANY type (filemove::copy_file_in: binary-safe, O_EXCL target, stock's
+   "<name> 1.<ext>"). A canvas keeps cvCopy (canvas_io) in the UI; this is every other file. Ok(new vault path). */
+#[tauri::command]
+fn copy_file(v: State<Vault>, path: String) -> Result<String, String> {
+    span_timed!("copy_file", (|| {
+        let root = cur_vault(&v).ok_or("no vault open")?;
+        let mut ix = v.index.lock().unwrap();
+        filemove::copy_file_in(&root, &mut ix, &path)
+    })())
+}
+
+/* #611 "Show in system explorer" on a file row: the file's folder in the OS file manager — the SAME opener
+   as the vault switcher's "Show in Files" (reveal_vault -> reveal_now: the OS opener with ONE argument, a
+   directory, no shell, cwd "/"). The file is resolved by desk_proc::vault_open_target (vault paths only,
+   ".." / absolute / NUL refused, symlinks resolved and confined to the vault) and the folder must be in this
+   window's sandbox. A directory is never run, so nothing is asked (as reveal_vault). */
+#[tauri::command]
+fn file_reveal(v: State<Vault>, path: String) -> Result<(), String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    spawn_allowed("reveal", None)?; // #144 lockdown: no program start at all when spawning is locked down
+    let real = desk_proc::vault_open_target(&root, &path)?;
+    let dir = if real.is_dir() { real } else { real.parent().map(Path::to_path_buf).ok_or("no folder")? };
+    if !sandbox::allows(&dir) {
+        return Err("sandboxed: Show in system explorer works for this window's vault only".into());
+    }
+    reveal_now(&dir)
+}
+
+/* #611 "Open in default app" on a file row (operator decision 2026-12-18: a core command, the consent dialog on
+   EVERY open). The path is the plugin shell's op "vault" (desk_shell) with everything but the plugin trust gate:
+   desk_proc::shell_prepare (vault-confined target via vault_open_target, symlinks resolved, the opener resolved
+   and pinned by fd), the native open question naming the file and saying opening it may run it (Deny =
+   nothing started), the identity recheck right before the exec (shell_open), cwd "/" and a cleaned PATH. It is
+   a user's click in the core menu, not a plugin, so restricted mode does not refuse it; the #144 spawn lockdown
+   (toggle 10) still does. The trust closure is constant: no trust is consulted for a core open. */
+#[tauri::command]
+async fn file_open_default(win: tauri::Window, v: State<'_, Vault>, path: String) -> Result<(), String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    spawn_allowed("shell vault", None)?;
+    desk_proc::vault_open_target(&root, &path)?; // vault paths only, before any question is queued
+    #[cfg(windows)]
+    win_shell_gate(&root, "vault", &path)?;
+    let desk_proc::ShellPrep { slot, opener, target: t, ask } = desk_proc::shell_prepare(&root, "vault", &path)?;
+    if !ask {
+        return Err("EINVAL: not a vault file".into()); // op "vault" always asks; anything else is refused
+    }
+    if !consent::ask(slot, win, consent::Kind::Spawn, consent::open_question(&opener, &t.arg)).await? {
+        eprintln!("[file] open default {:?}: denied by the user", t.arg);
+        return Err(format!("EPERM: open {} denied by the user", t.arg));
+    }
+    let opener_path = desk_proc::opener_path(std::env::var_os("PATH"), &root);
+    let seen = desk_proc::trust_epoch_now();
+    eprintln!("[file] open default {}", t.arg);
+    #[cfg(windows)]
+    let r = desk_proc::shell_open(seen, &t, &opener, opener_path, || true, |_l| {
+        win_exec_target_ok(&t.arg)?;
+        win_shell_execute(std::ffi::OsStr::new(&t.arg), "open")
+    });
+    #[cfg(unix)]
+    let r = desk_proc::shell_open(seen, &t, &opener, opener_path, || true, |l| {
+        let mut cmd = std::process::Command::new(l.program());
+        l.apply(&mut cmd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        cmd.spawn().map_err(|e| desk_proc::opener_err(&opener.file, &e))
+    })
+    .map(|mut c| {
+        std::thread::spawn(move || {
+            let _ = c.wait(); // reap it, no zombie
+        });
+    });
+    if let Err(e) = &r {
+        eprintln!("[file] open default {}: {e}", t.arg);
+    }
+    r
+}
+
 /* R34.8 — CONSENT IS REMEMBERED IN THE VAULT, not in the session. Measured on
    Obsidian: answering `Always update` wrote `.obsidian/app.json` =
    {"alwaysUpdateLinks": true} (31 bytes, committed as
@@ -1318,7 +3037,7 @@ fn link_consent_in(root: &Path) -> bool {
 /// not a bool = false, which is Obsidian's default for every key read this way
 /// (alwaysUpdateLinks, strictLineBreaks).
 fn app_bool_in(root: &Path, key: &str) -> bool {
-    let cfg = fs::read_to_string(root.join(".obsidian/app.json")).unwrap_or_default();
+    let cfg = vcfg_read(root, ".obsidian/app.json").unwrap_or_default();
     serde_json::from_str::<serde_json::Value>(&cfg)
         .ok()
         .and_then(|v| v.get(key).and_then(|b| b.as_bool()))
@@ -1339,7 +3058,7 @@ fn set_link_consent_in(root: &Path, on: bool) -> Result<(), String> {
 /// merge ONE boolean key into app.json — the refusal and temp+fsync+rename
 /// rules above hold for every key written through here
 fn set_app_bool_in(root: &Path, key: &str, on: bool) -> Result<(), String> {
-    let cur = fs::read_to_string(root.join(".obsidian/app.json")).unwrap_or_default();
+    let cur = vcfg_read_rmw(root, ".obsidian/app.json")?;
     let mut v = if cur.trim().is_empty() {
         serde_json::json!({})
     } else {
@@ -1404,6 +3123,120 @@ fn set_strict_line_breaks(v: State<Vault>, on: bool) -> Result<(), String> {
     set_app_bool_in(&root, "strictLineBreaks", on)
 }
 
+/* issue #657 — Settings > Editor > Advanced "Vim key bindings". The VAULT's `.obsidian/app.json`
+   "vimMode" (the key stock writes, RECON C), default OFF (absent / unparsable / not a bool = off,
+   app_bool_in). Written by the same merge as strictLineBreaks (set_app_bool_in: refuses a
+   non-object app.json, temp+fsync+rename); the Tauri arg is typed `bool`. ui/main.js vimCtl
+   flips Ed.setVim live on every mounted editor. */
+#[tauri::command]
+fn vim_mode(v: State<Vault>) -> bool {
+    cur_vault(&v).is_some_and(|r| app_bool_in(&r, "vimMode"))
+}
+
+#[tauri::command]
+fn set_vim_mode(v: State<Vault>, on: bool) -> Result<(), String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    set_app_bool_in(&root, "vimMode", on)
+}
+
+/* goal fold-heading (RECON R4) — Settings > Editor > Display "Fold heading". The VAULT's
+   `.obsidian/app.json` "foldHeading", DEFAULT TRUE ("Folding is turned on by default"): absent,
+   unparsable or not a bool = on, so this is the one app.json bool that cannot use app_bool_in
+   (whose fallback is false). Only a real JSON `false` turns it off. Written by the same merge
+   (set_app_bool_in: refuses a non-object app.json, temp+fsync+rename), and the UI only ever
+   sends a bool — the Tauri arg is typed `bool`, so a non-boolean value is rejected at the
+   boundary before it can reach the file. */
+fn fold_heading_in(root: &Path) -> bool {
+    let cfg = vcfg_read(root, ".obsidian/app.json").unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(&cfg)
+        .ok()
+        .and_then(|v| v.get("foldHeading").and_then(|b| b.as_bool()))
+        .unwrap_or(true)
+}
+
+#[tauri::command]
+fn fold_heading(v: State<Vault>) -> bool {
+    cur_vault(&v).is_none_or(|r| fold_heading_in(&r))
+}
+
+#[tauri::command]
+fn set_fold_heading(v: State<Vault>, on: bool) -> Result<(), String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    set_app_bool_in(&root, "foldHeading", on)
+}
+
+/* issue #119 — Properties (src-tauri/src/props.rs). "Properties in document" is
+   Obsidian's Editor > Display dropdown, Obsidian's key: app.json
+   "propertiesInDocument" = "visible" | "hidden" | "source", absent = visible. Read
+   on every ask (a hand edit or another window shows on the next settings open /
+   note open); written by the same merge as the boolean keys above. */
+fn app_value_in(root: &Path, key: &str) -> Option<serde_json::Value> {
+    let cfg = vcfg_read(root, ".obsidian/app.json")?;
+    serde_json::from_str::<serde_json::Value>(&cfg).ok()?.get(key).cloned()
+}
+
+fn props_mode_in(root: &Path) -> &'static str {
+    props::mode_of(app_value_in(root, "propertiesInDocument").as_ref())
+}
+
+fn set_props_mode_in(root: &Path, mode: &str) -> Result<(), String> {
+    if !props::MODES.contains(&mode) {
+        return Err(format!("unknown Properties in document mode {mode:?}"));
+    }
+    let cur = vcfg_read_rmw(root, ".obsidian/app.json")?;
+    let mut v = if cur.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str::<serde_json::Value>(&cur).map_err(|e| format!("app.json is not JSON ({e}) — refusing to overwrite it"))?
+    };
+    let o = v.as_object_mut().ok_or("app.json is not a JSON object — refusing to overwrite it")?;
+    o.insert("propertiesInDocument".into(), serde_json::Value::String(mode.into()));
+    let body = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+    vaultfs::write_atomic(root, Path::new(".obsidian/app.json"), body.as_bytes()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn props_mode(v: State<Vault>) -> String {
+    cur_vault(&v).map(|r| props_mode_in(&r)).unwrap_or("visible").to_string()
+}
+
+#[tauri::command]
+fn set_props_mode(v: State<Vault>, mode: String) -> Result<(), String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    set_props_mode_in(&root, &mode)
+}
+
+/// #119: the user's property types (.obsidian/types.json), lowercase name -> type
+#[tauri::command]
+fn props_types(v: State<Vault>) -> std::collections::BTreeMap<String, String> {
+    cur_vault(&v).map(|r| props::types_in(&r)).unwrap_or_default()
+}
+
+/// #119: assign (or with ty None, drop) the type of a property in types.json, by merge
+#[tauri::command]
+fn set_prop_type(v: State<Vault>, name: String, ty: Option<String>) -> Result<(), String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let cur = vcfg_read_rmw(&root, props::TYPES_REL)?;
+    let body = props::types_merged(&cur, &name, ty.as_deref())?;
+    vaultfs::write_atomic(&root, Path::new(props::TYPES_REL), body.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// #119: the notes whose frontmatter holds `key` (the Properties view's Rename)
+#[tauri::command]
+fn props_notes(v: State<Vault>, key: String) -> Vec<String> {
+    let ix = v.index.lock().unwrap();
+    props::notes_with(ix.docs().map(|(n, c, _)| (n, c)), &key)
+}
+
+/// #119: every vault property (key, notes holding it, distinct values) off the index
+#[tauri::command]
+fn props_index(v: State<Vault>) -> Vec<props::PropStat> {
+    span_timed!("props_index", {
+        let ix = v.index.lock().unwrap();
+        props::census(ix.docs().map(|(_, c, _)| c))
+    })
+}
+
 /* goal/minimalmargin — Obsidian's Settings > Editor > Display "Readable line
    length": `<vault>/.obsidian/app.json` "readableLineLength". Unlike the keys
    above its default is ON (stock 1.13.7 recon: a vault without the key paints
@@ -1411,7 +3244,7 @@ fn set_strict_line_breaks(v: State<Vault>, on: bool) -> Result<(), String> {
    `is-readable-line-width` class on every note view, which is the class the
    themes (Minimal 9.0.2) key their column width and file margins on. */
 fn readable_line_length_in(root: &Path) -> bool {
-    let cfg = fs::read_to_string(root.join(".obsidian/app.json")).unwrap_or_default();
+    let cfg = vcfg_read(root, ".obsidian/app.json").unwrap_or_default();
     serde_json::from_str::<serde_json::Value>(&cfg)
         .ok()
         .and_then(|v| v.get("readableLineLength").and_then(|b| b.as_bool()))
@@ -1444,6 +3277,19 @@ const GRAPH_BOOL_KEYS: [&str; 10] = [
     "close", "collapse-filter", "collapse-color-groups", "collapse-display", "collapse-forces",
     "showTags", "showAttachments", "hideUnresolved", "showOrphans", "showArrow",
 ];
+/// issue #603: the graph label font — OUR key in stock's graph.json, prefixed like appearance.json's
+/// opensidianWindowCorners so it can never collide with a stock option. One font-family NAME;
+/// "" / absent = Default (follow the interface font). Strict charset because the UI quotes the
+/// value into ctx.font: nothing stored may close a string, end a declaration, open a block or
+/// spell url(…) — quotes, ; { } ( ) \ < > and every control char are refused.
+const GRAPH_FONT_KEY: &str = "opensidianGraphFont";
+const GRAPH_FONT_MAX: usize = 200;
+fn graph_font_ok(v: &serde_json::Value) -> bool {
+    v.as_str().is_some_and(|s| {
+        s.chars().count() <= GRAPH_FONT_MAX
+            && s.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | ','))
+    })
+}
 /// colorGroups (R§3.3): `[{query: string, color: {a: number, rgb: 24-bit int}}]`
 fn graph_groups_ok(v: &serde_json::Value) -> bool {
     v.as_array().is_some_and(|a| {
@@ -1459,7 +3305,7 @@ fn graph_groups_ok(v: &serde_json::Value) -> bool {
 
 /// the whole graph.json object; absent / unreadable / unparsable / not an object = {}
 fn graph_settings_in(root: &Path) -> serde_json::Value {
-    read_capped(&root.join(GRAPH_REL))
+    vcfg_read(root, GRAPH_REL)
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .filter(|v| v.is_object())
         .unwrap_or_else(|| serde_json::json!({}))
@@ -1478,6 +3324,8 @@ fn set_graph_settings_in(root: &Path, patch: &serde_json::Value) -> Result<(), S
             val.is_string()
         } else if k == "colorGroups" {
             graph_groups_ok(val)
+        } else if k == GRAPH_FONT_KEY {
+            graph_font_ok(val)
         } else {
             return Err(format!("graph.json: key {k:?} is not ours to write"));
         };
@@ -1485,7 +3333,7 @@ fn set_graph_settings_in(root: &Path, patch: &serde_json::Value) -> Result<(), S
             return Err(format!("graph.json: bad value for {k:?}"));
         }
     }
-    let cur = read_capped(&root.join(GRAPH_REL)).unwrap_or_default();
+    let cur = vcfg_read_rmw(root, GRAPH_REL)?;
     let mut v = if cur.trim().is_empty() {
         serde_json::json!({})
     } else {
@@ -1537,7 +3385,7 @@ fn rename_note(v: State<Vault>, old: String, new: String, otel: Option<perf::Ctx
 
    WHERE IT GOES. Obsidian says "moved to your system trash". This app cannot
    honestly say that: `sandbox.rs::write_roots` grants write access to /tmp,
-   /dev, /run, /var/tmp, ~/.cache, ~/.local/share/dev.koto.opensidian, the vault
+   /dev, /run, /var/tmp, ~/.cache, ~/.local/share/com.madewithtea.opensidian, the vault
    and the config file — and to nothing else. ~/.local/share/Trash is NOT in
    that set, so under an enforced Landlock ruleset (which the box enforces) an
    XDG trash move is EACCES, and widening the ruleset to reach a directory full
@@ -1566,7 +3414,7 @@ const TRASH_DIR: &str = ".trash";
 /// what the UI reports, and what a test reads the original bytes back from.
 fn delete_note_in(root: &Path, ix: &mut Index, name: &str) -> Result<String, String> {
     let rel = safe_rel(name).ok_or("invalid name")?;
-    let key = rel.display().to_string();
+    let key = vaultfs::rel_slash(&rel);
     let frel = note_rel(name).ok_or("invalid name")?;
     // S2: confined to the vault, and never through a symlinked leaf/parent
     let p = note_path_in(root, name, false).ok_or("invalid name")?;
@@ -1574,6 +3422,9 @@ fn delete_note_in(root: &Path, ix: &mut Index, name: &str) -> Result<String, Str
         return Err("no such note".into());
     }
     let tdir = Path::new(TRASH_DIR);
+    // File recovery: no visible row (stock A9); bytes newer than the last
+    // snapshot are kept first (DEVIATION, data loss) + an internal tombstone
+    FILEHIST.pre_delete(root, &hist_locate, &frel);
     // audit #6: a symlinked (or swapped) .trash is refused, never written through
     vaultfs::Vault::open(root)
         .and_then(|vfs| {
@@ -1588,9 +3439,13 @@ fn delete_note_in(root: &Path, ix: &mut Index, name: &str) -> Result<String, Str
             // index==disk: the key is gone, so every inbound link stops resolving
             // and R24.9's faded rendering appears. No other note is touched.
             ix.remove(&key);
-            dest.display().to_string()
+            vaultfs::rel_slash(&dest)
         })
-        .map_err(|e| format!("cannot move the note to the vault trash: {e}"))
+        .map_err(|e| {
+            // the note is still where it was: journal it live again
+            FILEHIST.external(root, &hist_locate, &frel);
+            format!("cannot move the note to the vault trash: {e}")
+        })
 }
 
 /// R24.7: the explorer's Delete, behind the confirmation the UI raises. The
@@ -1603,6 +3458,136 @@ fn delete_note(v: State<Vault>, name: String, otel: Option<perf::Ctx>) -> Result
     span_timed!(otel => "delete_note", delete_note_in(&root, &mut ix, &name))
 }
 
+/* ---------- File recovery commands (stock 1.13.7 RECON A3-A15, A19) ----------
+   The modal (ui/filerec.js) lists snapshotted files and their versions; the
+   store lives outside the vault. Paths here are store keys: vault-relative,
+   `/` separated, WITH the extension ("sub/N.md"). */
+fn hist_run<R>(v: &Vault, f: impl FnOnce(&mut filehist::Hist) -> R) -> Result<R, String> {
+    let root = cur_vault(v).ok_or("no vault open")?;
+    FILEHIST.with(&root, &hist_locate, f).ok_or_else(|| "file recovery is off".to_string())
+}
+
+/// What filehist_opened snapshots: a note NAME ("sub/N" -> "sub/N.md"), or a
+/// vault PATH that already carries a history extension other than lowercase
+/// ".md" — a canvas / base / "Up.MD" (FR-TYPES-11/12; history::is_note).
+fn hist_open_rel(name: &str) -> Option<PathBuf> {
+    if !name.ends_with(".md") && history::is_note(name) {
+        return safe_rel(name);
+    }
+    note_rel(name)
+}
+
+/// stock A6: a note opened in an editor gets a baseline snapshot (deduped).
+#[tauri::command]
+fn filehist_opened(v: State<Vault>, name: String) {
+    if let (Some(root), Some(rel)) = (cur_vault(&v), hist_open_rel(&name)) {
+        FILEHIST.opened(&root, &hist_locate, &rel);
+    }
+}
+
+/// stock G6 / A9: every path with a listed snapshot (deleted files included).
+#[tauri::command]
+fn filehist_files(v: State<Vault>) -> Result<Vec<String>, String> {
+    hist_run(&v, |h| filehist::visible_files(&h.store))
+}
+
+/// FR-TYPES-S1/S2: the modal's read-only queries hash-verify whole blobs (a
+/// 50 MB snapshot = seconds in a debug build). As sync commands they ran on the
+/// main thread and froze the webview (keys lost, Escape ignored); not any more.
+async fn hist_bg<R: Send + 'static>(root: Option<PathBuf>, f: impl FnOnce(&mut filehist::Hist) -> R + Send + 'static) -> Result<R, String> {
+    let root = root.ok_or("no vault open")?;
+    tauri::async_runtime::spawn_blocking(move || FILEHIST.with(&root, &hist_locate, f))
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "file recovery is off".to_string())
+}
+
+/// stock A5: the listed snapshots of `path`, newest first (date + size).
+#[tauri::command]
+async fn filehist_versions(v: State<'_, Vault>, path: String) -> Result<Vec<filehist::Row>, String> {
+    hist_bg(cur_vault(&v), move |h| filehist::version_rows(&h.store, &path)).await
+}
+
+/// The text of snapshot `seq` (lossy UTF-8: a preview / Copy source).
+/// `max` (bytes, optional): only the first `max` bytes, cut on a char
+/// boundary — the modal's preview of a 50 MB note must not push 50 MB through
+/// IPC into the webview (FR-TYPES-S2: that froze the modal).
+#[tauri::command]
+async fn filehist_read(v: State<'_, Vault>, seq: u64, max: Option<usize>) -> Result<String, String> {
+    let mut b = hist_bg(cur_vault(&v), move |h| h.store.read_version(seq)).await?.map_err(|e| e.to_string())?;
+    if let Some(m) = max.filter(|m| *m < b.len()) {
+        let mut cut = m;
+        while cut > 0 && (b[cut] & 0xc0) == 0x80 {
+            cut -= 1;
+        }
+        b.truncate(cut);
+    }
+    Ok(String::from_utf8_lossy(&b).into_owned())
+}
+
+/// stock A12 "Show changes": line diff of `seq` vs the next older snapshot.
+#[tauri::command]
+async fn filehist_diff(v: State<'_, Vault>, seq: u64) -> Result<Vec<filehist::DiffLine>, String> {
+    hist_bg(cur_vault(&v), move |h| filehist::diff_prev(&h.store, seq)).await?.map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+struct Restored {
+    /// store key of the file written back
+    path: String,
+    /// when the restored snapshot was taken (the notice's "from N minutes ago")
+    ts_ms: u64,
+}
+
+/// stock A15 / A10: write snapshot `seq` back over (or recreate) its file,
+/// no confirmation, and add a snapshot for it. The index lock is taken FIRST
+/// (lock order) and the note re-read into it, so the watcher never mistakes
+/// the restore for an external edit (which would add a second row).
+/// `as_path` (optional): the name the modal shows (NFC) — used only to
+/// recreate a vanished file (FR-TYPES-15, see filehist::recreate_alias_ok).
+#[tauri::command]
+fn filehist_restore(app: tauri::AppHandle, v: State<Vault>, seq: u64, as_path: Option<String>) -> Result<Restored, String> {
+    use tauri::Emitter as _;
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    let mut ix = v.index.lock().unwrap();
+    let (path, ts_ms) = FILEHIST
+        .with(&root, &hist_locate, |h| -> Result<(String, u64), String> {
+            let ts = h.store.entry(seq).map(|e| e.ts_ms).ok_or_else(|| format!("no snapshot {seq}"))?;
+            let e = h.restore_as(seq, as_path.as_deref(), filehist::now_ms()).map_err(|e| e.to_string())?;
+            Ok((e.path, ts))
+        })
+        .ok_or("file recovery is off")??;
+    let name = path.strip_suffix(".md").filter(|n| safe_rel(n).is_some()).map(str::to_string);
+    if let Some(n) = &name {
+        if let Some(text) = note_rel(n).and_then(|r| read_capped_in(&root, &r)) {
+            let key = safe_rel(n).map(|p| p.display().to_string()).unwrap_or_default();
+            ix.upsert(&key, &text);
+        }
+    }
+    drop(ix);
+    if let Some(n) = name {
+        // own write, invisible to the watcher: tell the window so an open tab re-reads it
+        let _ = app.emit("vault-changed", &watcher::Change { modified: vec![n], ..Default::default() });
+    }
+    Ok(Restored { path, ts_ms })
+}
+
+/// stock A19 "Clear history": every snapshot of this vault gone.
+#[tauri::command]
+fn filehist_clear(v: State<Vault>) -> Result<(), String> {
+    hist_run(&v, |h| h.clear())?.map_err(|e| e.to_string())
+}
+
+/// The settings tab / core plugin switch wrote a vault config file: the open
+/// store follows it (settings.rs settings_model calls this after a write).
+pub(crate) fn filehist_cfg_written(root: &Path, file: &str) {
+    match file {
+        "file-recovery" => FILEHIST.reload_settings(root),
+        "core-plugins" => FILEHIST.plugin_switched(root, &hist_locate),
+        _ => {}
+    }
+}
+
 #[tauri::command]
 fn vault_get(v: State<Vault>) -> Option<String> {
     cur_vault(&v).map(|p| p.display().to_string())
@@ -1611,7 +3596,19 @@ fn vault_get(v: State<Vault>) -> Option<String> {
 /* R1.6 vault persistence: ~/.opensidian.json {"last": path, "list": [paths]}.
    Written only on explicit open/create — VAULT_DIR boots (probes) never touch it. */
 fn cfg_path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())).join(".opensidian.json")
+    PathBuf::from(user_home()).join(".opensidian.json")
+}
+
+/// $HOME on Unix (/ when unset); %USERPROFILE%, then $HOME, on Windows.
+fn user_home() -> String {
+    #[cfg(windows)]
+    {
+        std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("HOME").unwrap_or_else(|_| "/".into())
+    }
 }
 
 /// whole config as a Value, read under the shared cfg lock (cfgstore.rs)
@@ -1631,13 +3628,86 @@ fn cfg_value() -> serde_json::Value {
    rename. A call site names the key it changes, never a whole Value it read
    earlier (that read is stale by the time another window has written). */
 fn cfg_update(ops: &[cfgstore::Op]) {
-    let r = match spawner::client() {
-        Some(c) => c.cfg(ops), // confined: the unconfined spawner applies the Ops
-        None => cfgstore::update_in(&vaultlock::env_lock_dir(), &cfg_path(), ops).map(|_| ()),
-    };
-    if let Err(e) = r {
+    if let Err(e) = cfg_try_update(ops) {
         eprintln!("config write failed: {e}");
     }
+}
+
+/// the same write, the error returned: for a caller that must not go on when it failed
+/// (#288 review: uninstall refuses when the pin could not be forgotten)
+pub(crate) fn cfg_try_update(ops: &[cfgstore::Op]) -> Result<(), String> {
+    match spawner::client() {
+        Some(c) => c.cfg(ops), // confined: the unconfined spawner applies the Ops
+        None => cfgstore::update_in(&vaultlock::env_lock_dir(), &cfg_path(), ops).map(|_| ()),
+    }
+}
+
+/* dev-red3: the update check's bookkeeping file (updates.rs "the update state file"), next to
+   the config. Same shape as cfg_value / cfg_update: a confined window asks the spawner (it has no
+   rule on $HOME), an unconfined one does the locked RMW itself (cfgstore::update_state_in: only
+   the update-state Ops, atomic rename, 0600). */
+fn upd_state_path() -> PathBuf {
+    cfg_path().with_file_name(updates::STATE_FILE)
+}
+
+pub(crate) fn upd_state_value() -> serde_json::Value {
+    if let Some(c) = spawner::client() {
+        return c.read_upd_state().unwrap_or_else(|e| {
+            eprintln!("update state read failed: {e}");
+            serde_json::json!({})
+        });
+    }
+    cfgstore::read_value_in(&vaultlock::env_lock_dir(), &upd_state_path())
+}
+
+pub(crate) fn upd_state_try_update(ops: &[cfgstore::Op]) -> Result<(), String> {
+    match spawner::client() {
+        Some(c) => c.upd_state(ops),
+        None => cfgstore::update_state_in(&vaultlock::env_lock_dir(), &upd_state_path(), ops).map(|_| ()),
+    }
+}
+
+pub(crate) fn upd_state_update(ops: &[cfgstore::Op]) {
+    if let Err(e) = upd_state_try_update(ops) {
+        eprintln!("update state write failed: {e}");
+    }
+}
+
+/// #144 toggle 3: the network choke point (security::net_check) with the current config.
+/// Called first by every outbound path; `every_outbound_path_goes_through_the_choke_point` pins it.
+pub(crate) fn net_allowed(what: &str) -> Result<(), String> {
+    security::net_check(&security::effective(&cfg_value()), what)
+}
+
+/// #144 toggle 2 (+ 3): the plugin network commands ask this — offline first, then the
+/// community-plugin network toggle (security::plugin_net_check). `plugin` is a message label.
+pub(crate) fn plugin_net_allowed(what: &str, plugin: Option<&str>) -> Result<(), String> {
+    security::plugin_net_check(&security::effective(&cfg_value()), what, plugin)
+}
+
+/// #144 toggle 10: desk_proc_spawn + desk_shell ask this BEFORE consent::admit (no question
+/// queued, no dialog) with the EFFECTIVE value (live, lockdown included)
+pub(crate) fn spawn_allowed(what: &str, plugin: Option<&str>) -> Result<(), String> {
+    security::spawn_check(&security::effective(&cfg_value()), what, plugin).map_err(|e| {
+        eprintln!("[sec] refused {e}");
+        e
+    })
+}
+
+/// #144 toggle 4: the vault-media commands and the opensidian-img: handler ask this
+/// with the EFFECTIVE value (live: no reload needed for the refusal itself)
+pub(crate) fn media_allowed(what: &str) -> Result<(), String> {
+    security::media_check(&security::effective(&cfg_value()), what)
+}
+
+/// #144 toggles 8 + 9: clip_text / clip_has_text / clip_set_text ask this FIRST with the
+/// EFFECTIVE value (live) and the page realm's taint (security::REALM_PLUGIN)
+pub(crate) fn clip_allowed(what: &str) -> Result<(), String> {
+    let tainted = security::REALM_PLUGIN.load(std::sync::atomic::Ordering::SeqCst);
+    security::clip_check(&security::effective(&cfg_value()), tainted, what).map_err(|e| {
+        eprintln!("[sec] refused {e}");
+        e
+    })
 }
 
 fn cfg_set(k: &str, x: serde_json::Value) {
@@ -1661,8 +3731,8 @@ fn persist_vault(p: &Path) {
     cfg_update(&[cfgstore::Op::PushRecent(p.display().to_string())]);
 }
 
-/* ux-4: left sidebar width persistence (clamped 150-600, default 200 total
-   = 44 ribbon + 156 #side stays when the key is absent) */
+/* ux-4: left sidebar width persistence (clamped 150-600, default 344 total
+   = 44 ribbon + 300 #side, stock 1.13.7, stays when the key is absent) */
 #[tauri::command]
 fn get_sidebar_w() -> Option<u64> {
     cfg_value()["sidebar_w"].as_u64()
@@ -1707,7 +3777,7 @@ fn read_workspace(v: State<Vault>) -> Option<serde_json::Value> {
     span_timed!(
         "read_workspace",
         cur_vault(&v)
-            .and_then(|root| fs::read_to_string(workspace_path(&root)).ok())
+            .and_then(|root| vcfg_read(&root, ".obsidian/workspace.json"))
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
     )
 }
@@ -1736,8 +3806,7 @@ fn insert_datetime(v: State<Vault>, kind: String, tm: datefmt::Tm) -> Result<Str
 
 /// read-only lookup of one string key in <vault>/.obsidian/templates.json
 fn templates_format(root: &Path, key: &str) -> Option<String> {
-    let p = root.join(".obsidian").join("templates.json");
-    let s = read_capped(&p)?;
+    let s = vcfg_read(root, ".obsidian/templates.json")?;
     let j: serde_json::Value = serde_json::from_str(&s).ok()?;
     j.get(key)?.as_str().map(str::to_owned)
 }
@@ -1796,9 +3865,320 @@ fn write_workspace(
     )
 }
 
+
+/* #94 WORKSPACE MANAGER (src-tauri/src/wsmgr.rs): named layouts in <vault>/.obsidian/workspaces.json,
+   Obsidian's core "Workspaces" file. Reads never fail (a missing/corrupt file lists as empty, R28.13's
+   rule); mutations are VAULT-SCOPED exactly like write_workspace — the UI names the vault the layout was
+   serialized from and a disagreeing vault is refused, so a saved layout can never land in another vault. */
+#[tauri::command]
+fn wsm_list(v: State<Vault>) -> serde_json::Value {
+    span_timed!("wsm_list", cur_vault(&v).map(|r| wsmgr::list(&wsmgr::read_in(&r))).unwrap_or_else(|| wsmgr::list(&wsmgr::OnDisk::Absent)))
+}
+
+#[tauri::command]
+fn wsm_get(v: State<Vault>, name: String) -> Option<serde_json::Value> {
+    span_timed!("wsm_get", cur_vault(&v).and_then(|r| wsmgr::get(&wsmgr::read_in(&r), &name)))
+}
+
+/// op: "save" (name, layout) | "delete" (name) | "rename" (name -> to) | "activate" (name)
+#[tauri::command(async)]
+fn wsm_op(
+    v: State<Vault>,
+    vault: String,
+    op: String,
+    name: String,
+    to: Option<String>,
+    layout: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    span_timed!("wsm_op", (|| {
+        let root = cur_vault(&v).ok_or("no vault open")?;
+        if root != PathBuf::from(&vault) {
+            return Err(format!("stale workspaces write: serialized from {vault}, current vault is {}", root.display()));
+        }
+        wsm_op_in(&root, &op, &name, to.as_deref(), layout.as_ref())
+    })())
+}
+
+fn wsm_op_in(root: &Path, op: &str, name: &str, to: Option<&str>, layout: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {
+    match op {
+        "save" => {
+            let l = layout.ok_or("save: no layout")?;
+            wsmgr::mutate_in(root, |d| wsmgr::op_save(d, name, l))
+        }
+        "delete" => wsmgr::mutate_in(root, |d| wsmgr::op_delete(d, name)),
+        "rename" => {
+            let t = to.ok_or("rename: no new name")?;
+            wsmgr::mutate_in(root, |d| wsmgr::op_rename(d, name, t))
+        }
+        "activate" => wsmgr::mutate_in(root, |d| wsmgr::op_activate(d, name)),
+        _ => Err(format!("wsm_op: unknown op {op:?}")),
+    }
+}
 #[tauri::command]
 fn recent_vaults() -> Vec<String> {
-    span_timed!("recent_vaults", read_cfg().1.into_iter().filter(|p| Path::new(p).is_dir()).collect())
+    span_timed!("recent_vaults", recent_shown(read_cfg().1).into_iter().filter(|p| Path::new(p).is_dir()).collect())
+}
+
+/// Windows: the vault path a person sees and the recent list records. canonicalize answers in
+/// the verbatim form (`\\?\D:\notes`), which is right for file calls but not as a NAME: it is not
+/// what the user picked or will recognise, and the same vault, once picked (`D:\notes`) and once
+/// opened through argv (open in new window, switch), showed up twice in the recent list. The
+/// plain form (desk_proc::plain_path) names the same directory. Every config key that must not
+/// drift (trust, secrets, window record, vault id, lock) canonicalizes on its own, so none of
+/// them changes. Elsewhere: unchanged.
+fn shown_vault_path(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    return desk_proc::plain_path(&p);
+    #[cfg(not(windows))]
+    p
+}
+
+/// the recent list as shown: entries an older build recorded in the verbatim form are shown
+/// plain, and a vault recorded in both forms is shown once (its newest place). The config file
+/// is not rewritten here.
+fn recent_shown(list: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in list {
+        let s = shown_vault_path(PathBuf::from(&p)).display().to_string();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/* ---- #577 the intro screen's row menu + folder drop ----
+   Every command here acts on a path the page NAMES, so each one first checks that the path is
+   an entry of the recent list as recent_vaults shows it (the registry): the page cannot make
+   them reveal, forget or rename an arbitrary directory. Remove from List is a config edit
+   only. Show in Files hands the folder to the OS opener as ONE argv entry (no shell, no
+   string building). Rename renames the vault FOLDER inside its parent (READY §2: refusals
+   a-g); a refusal changes nothing on disk or in the config. A drop is a one-shot ticket
+   (dropticket.rs) — the page never names the dropped path — and drop_vault only answers
+   which folder it was, after the Open Folder rules; the page then opens it through the same
+   pick_vault / open_vault_window as Open Folder, which apply vault_rules again. */
+
+/// the recent-list entry the page named, or Err (not a vault of the list)
+fn recent_entry(path: &str) -> Result<PathBuf, String> {
+    if recent_shown(read_cfg().1).iter().any(|p| p == path) {
+        Ok(PathBuf::from(path))
+    } else {
+        Err(format!("not in the recent vaults: {path}"))
+    }
+}
+
+/// Remove from List: forget the entry, never touch the folder
+#[tauri::command]
+fn forget_vault(path: String) -> Result<(), String> {
+    recent_entry(&path)?;
+    eprintln!("[introscreen] forget {path}");
+    cfg_try_update(&[cfgstore::Op::ForgetRecent(path)])
+}
+
+/// Show in Files: the vault folder in the OS file manager
+#[tauri::command]
+fn reveal_vault(path: String) -> Result<(), String> {
+    let p = recent_entry(&path)?;
+    vault_rules(&p)?; // #504: gate the path AS LISTED — its canonical form hides a symlink from link_gate
+    let c = fs::canonicalize(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    vault_rules(&c)?;
+    if !sandbox::allows(&c) {
+        return Err(format!("sandboxed to {} — Show in Files works for this window's vault only", sandbox::confined_to().map(|r| r.display().to_string()).unwrap_or_default()));
+    }
+    reveal_now(&c)
+}
+
+#[cfg(unix)]
+fn reveal_now(dir: &Path) -> Result<(), String> {
+    let opener = if cfg!(target_os = "macos") { "/usr/bin/open" } else { desk_proc::OPENER };
+    // the evidence line the introscreen phase reads: program + the one argv entry
+    eprintln!("[introscreen] reveal {opener} argv={:?}", [dir]);
+    std::process::Command::new(opener)
+        .arg(dir)
+        .current_dir(desk_proc::OPENER_CWD)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("{opener}: {e}"))
+}
+
+/// Windows: ShellExecuteW "explore" with the folder as its one parameter (no cmd.exe)
+#[cfg(windows)]
+fn reveal_now(dir: &Path) -> Result<(), String> {
+    let d = shown_vault_path(dir.to_path_buf());
+    eprintln!("[introscreen] reveal ShellExecuteW explore {:?}", d);
+    win_shell_execute(d.as_os_str(), "explore")
+}
+
+/// READY §2 b: a new vault folder name — one path component a person can type everywhere
+fn vault_name_ok(name: &str) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("not a valid folder name ({why}): {name:?}"));
+    if name.is_empty() {
+        return bad("empty");
+    }
+    if name.trim() != name {
+        return bad("leading or trailing space");
+    }
+    if name == "." || name == ".." || name.starts_with('.') {
+        return bad("hidden or dot name");
+    }
+    if name.len() > 255 {
+        return bad("longer than 255 bytes");
+    }
+    if name.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
+        return bad("slash, backslash or control character");
+    }
+    if cfg!(windows) {
+        if name.chars().any(|c| "<>:\"|?*".contains(c)) || name.ends_with('.') {
+            return bad("character Windows does not allow");
+        }
+        let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let dev = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+            || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+        if dev {
+            return bad("reserved device name");
+        }
+    }
+    Ok(())
+}
+
+/// rename that never replaces: Linux renameat2(RENAME_NOREPLACE) (a taken name = EEXIST from the
+/// kernel, no window between check and rename). A filesystem without it (EINVAL) and other OSes:
+/// the caller's check, then rename (documented race, READY §2 c).
+#[cfg(target_os = "linux")]
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    let (a, b) = (c(from)?, c(to)?);
+    // SAFETY: two NUL-terminated paths that outlive the call
+    let r = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EINVAL) && fs::symlink_metadata(to).is_err() {
+        return fs::rename(from, to);
+    }
+    Err(e)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(from, to)
+}
+
+/// same device as its parent (not a mount point); unknown = refused
+#[cfg(unix)]
+fn same_dev(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((fs::metadata(a), fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev())
+}
+#[cfg(not(unix))]
+fn same_dev(_: &Path, _: &Path) -> bool {
+    true
+}
+
+/// Rename...: the vault folder, inside its parent. Ok = the new path (as the list shows it)
+#[tauri::command]
+fn rename_vault(path: String, name: String) -> Result<String, String> {
+    let r = rename_vault_in(&vaultlock::env_lock_dir(), &path, &name);
+    match &r {
+        Ok(to) => eprintln!("[introscreen] rename {path:?} -> {to:?}"),
+        Err(e) => eprintln!("[introscreen] rename refused {path:?} -> {name:?}: {e}"),
+    }
+    r
+}
+
+fn rename_vault_in(locks: &Path, path: &str, name: &str) -> Result<String, String> {
+    // g: a confined window (landlock) renames nothing outside its vault, and the spawner has no
+    // rename op on purpose (READY §2 g)
+    if let Some(root) = sandbox::confined_to() {
+        return Err(format!("sandboxed to {} — rename the vault from the start window (no vault open)", root.display()));
+    }
+    let p = recent_entry(path)?; // a
+    vault_name_ok(name)?; // b
+    let meta = fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{} is a symlink — rename the folder it points to instead", p.display())); // e
+    }
+    vault_rules(&p)?; // f + #504: gate the path AS LISTED (an ancestor symlink is invisible once canonical)
+    let canon = fs::canonicalize(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    vault_rules(&canon)?; // f
+    let parent = canon.parent().ok_or_else(|| format!("{} has no parent folder", canon.display()))?;
+    if !same_dev(&canon, parent) {
+        return Err(format!("{} is a mount point — not renamed", canon.display())); // e
+    }
+    let to = parent.join(name);
+    if to.file_name() != Some(std::ffi::OsStr::new(name)) || to.parent() != Some(parent) {
+        return Err(format!("not a valid folder name: {name:?}"));
+    }
+    vault_rules_new(&to)?; // f, for the target
+    if fs::symlink_metadata(&to).is_ok() {
+        return Err(format!("a folder named {name:?} already exists next to this vault")); // c
+    }
+    // d: hold the vault's own lock across the rename: no window has it open, and none can
+    // open it until the folder has its new name
+    let lock = vaultlock::acquire_in(locks, &canon).map_err(|e| match e {
+        vaultlock::LockErr::Busy(_) => format!("{} is open in a window — close it first", canon.display()),
+        e => e.to_string(),
+    })?;
+    let done = rename_noreplace(&canon, &to).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("a folder named {name:?} already exists next to this vault"),
+        _ => format!("rename failed: {e}"),
+    });
+    drop(lock);
+    done?;
+    let shown = shown_vault_path(to).display().to_string();
+    let mut ops = vec![cfgstore::Op::RenameRecent { from: path.to_string(), to: shown.clone() }];
+    if canon.display().to_string() != path {
+        ops.push(cfgstore::Op::RenameRecent { from: canon.display().to_string(), to: shown.clone() });
+    }
+    cfg_try_update(&ops).map_err(|e| format!("renamed on disk to {shown}, but the recent list was not updated: {e}"))?;
+    Ok(shown)
+}
+
+/// the vault rules for a path that does not exist yet (vault_rules wants a directory)
+fn vault_rules_new(p: &Path) -> Result<(), String> {
+    if !picker_allows(p) {
+        return Err(format!("not allowed as a vault: {}", p.display()));
+    }
+    Ok(())
+}
+
+/// a folder dropped onto the intro screen: the ticket's ONE path, a directory, canonical, under
+/// the Open Folder rules. Ok = the folder; the page opens it like Open Folder does.
+#[tauri::command]
+fn drop_vault(win: tauri::Window, ticket: String) -> Result<String, String> {
+    let paths = dropticket::take(win.label(), &ticket).map_err(|e| e.say())?;
+    let r = drop_vault_paths(&paths);
+    match &r {
+        Ok(p) => eprintln!("[introscreen] drop opens {p:?}"),
+        Err(e) => eprintln!("[introscreen] drop refused: {e}"),
+    }
+    r
+}
+
+fn drop_vault_paths(paths: &[PathBuf]) -> Result<String, String> {
+    let p = match paths {
+        [p] => p,
+        [] => return Err("nothing was dropped".into()),
+        _ => return Err(format!("{} items dropped — drop ONE folder to open it as a vault", paths.len())),
+    };
+    if !p.is_absolute() {
+        return Err("not a local folder".into());
+    }
+    let c = fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    if !c.is_dir() {
+        return Err(format!("{} is a file — drop a folder to open it as a vault", c.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+    }
+    vault_rules(p)?; // #504: gate the path AS DROPPED — its canonical form hides a symlink from link_gate
+    vault_rules(&c)?;
+    Ok(shown_vault_path(c).display().to_string())
 }
 
 /// the BOOT picker's one bind (vaultbleed: Err once this process has a vault —
@@ -1810,7 +4190,7 @@ fn pick_vault(app: tauri::AppHandle, win: tauri::Window, v: State<Vault>, path: 
 
 fn pick_vault_inner(app: &tauri::AppHandle, win: &tauri::Window, v: &State<Vault>, path: &str) -> Result<String, String> {
     let p = PathBuf::from(path.trim());
-    vault_rules(&p)?; // S4 + is_dir — shared with the argv boot (vaultarg)
+    let p = vault_rules(&p)?; // S4 + is_dir — shared with the argv boot (vaultarg)
     if let Some(cur) = cur_vault(v) {
         // checked BEFORE the restart decision: a bound process never restarts here
         return Err(BindErr::Bound(cur, p).to_string());
@@ -1824,6 +4204,7 @@ fn pick_vault_inner(app: &tauri::AppHandle, win: &tauri::Window, v: &State<Vault
     }
     bind_vault(v, &p)?; // Err once bound: a live process is never re-rooted
     persist_vault(&p);
+    agent_sync(app);
     Ok(p.display().to_string())
 }
 
@@ -1864,6 +4245,11 @@ fn make_vault_dir(parent: &str, name: &str) -> Result<PathBuf, String> {
     if !sandbox::allows(Path::new(parent.trim())) {
         return Err(format!("sandboxed to {} — create the folder outside Opensidian, then pick it and restart", sandbox::confined_to().unwrap().display()));
     }
+    // 09-F2: Windows has no umask; the vault gets a protected owner/SYSTEM/Administrators DACL
+    // instead of inheriting "Authenticated Users: Modify" from C:\ or a data volume.
+    #[cfg(windows)]
+    vaultfs::create_vault_dir(&p).map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
     fs::create_dir_all(&p).map_err(|e| e.to_string())?;
     seed_new_vault(&p).map_err(|e| e.to_string())?;
     Ok(p)
@@ -1885,6 +4271,7 @@ fn create_vault(app: tauri::AppHandle, win: tauri::Window, v: State<Vault>, pare
         }
         bind_vault(&v, &p)?;
         persist_vault(&p);
+        agent_sync(&app);
         Ok(p.display().to_string())
     })
 }
@@ -1913,7 +4300,7 @@ fn create_vault_dir(parent: String, name: String) -> Result<String, String> {
 #[tauri::command]
 async fn open_vault_window(app: tauri::AppHandle, win: tauri::Window, v: State<'_, Vault>, path: String, replace: bool) -> Result<u32, String> {
     let p = PathBuf::from(path.trim());
-    vault_rules(&p)?;
+    let p = vault_rules(&p)?; // #504: the canonical target for a linked vault
     if let Some(cur) = cur_vault(&v) {
         if p.canonicalize().ok() == cur.canonicalize().ok() {
             return Err(format!("{} is the vault of this window", p.display()));
@@ -1979,7 +4366,7 @@ async fn await_switch(app: &tauri::AppHandle, p: &Path, pid: u32, sw: &spawn::Sw
             {
                 use tauri::Manager;
                 if let Some(w) = app.webview_windows().values().next() {
-                    let r = WinRect { x: sw.x as f64, y: sw.y as f64, w: sw.w as f64, h: sw.h as f64, max: sw.max, dec: false };
+                    let r = WinRect { x: sw.x as f64, y: sw.y as f64, w: sw.w as f64, h: sw.h as f64, max: sw.max, dec: false, full: false, tiled: false, comp: false };
                     winsize_save(&w.as_ref().window(), r, "switch");
                 }
             }
@@ -2042,9 +4429,15 @@ static SWITCH_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /* goal winsize (winsize.rs has the rules and the stock evidence pointers).
    WIN_REC: this vault's saved record + the config default size, read in main()
    before the Builder; set => the window is created hidden and winsize_restore
-   places + shows it in setup. A switch-started window never reads it (the old
-   window's rect wins). WIN_TRACK: the last normal (not maximized) bounds. */
+   places it in setup (#281: the SHOW is boot_show's). A switch-started window never reads it
+   (the old window's rect wins). WIN_TRACK: the last normal (not maximized) bounds. */
 static WIN_REC: OnceLock<(serde_json::Value, (f64, f64))> = OnceLock::new();
+/* #281 startup reveal (reveal.rs): every window that boots INTO a vault (not a switch, not the
+   picker) is created hidden and shown once — by boot_reveal (the UI: layout + theme + tree +
+   tabs in) or by the reveal::FALLBACK timer, whichever is first. BOOT_MAX: the restored record
+   is maximized; applied before the show, so the first mapped frame is already the final size. */
+static BOOT_GATE: reveal::Gate = reveal::Gate::new();
+static BOOT_MAX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WIN_TRACK: Mutex<winsize::Track> = Mutex::new(winsize::Track::new());
 
 /// the record's key: the canonical vault path
@@ -2052,8 +4445,10 @@ fn winsize_key(p: &Path) -> String {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf()).display().to_string()
 }
 
-/// setup: sanitise the record against the monitors' work areas, then size,
-/// place (or centre), show, maximize — before the user sees a frame.
+/// setup: sanitise the record against the monitors' work areas, then size and
+/// place (or centre) the HIDDEN window. #281: no show here — boot_show maps it
+/// once (maximized first when the record says so): the user never watches the
+/// window resize, and never sees it before the UI is in.
 fn winsize_restore(w: &tauri::WebviewWindow, rec: &serde_json::Value, default: (f64, f64), wayland: bool) {
     let mut ms = w.available_monitors().unwrap_or_default();
     if let Ok(Some(p)) = w.primary_monitor() {
@@ -2078,10 +4473,7 @@ fn winsize_restore(w: &tauri::WebviewWindow, rec: &serde_json::Value, default: (
             let _ = w.center();
         }
     }
-    let _ = w.show();
-    if plan.max {
-        let _ = w.maximize();
-    }
+    BOOT_MAX.store(plan.max, std::sync::atomic::Ordering::SeqCst);
     eprintln!("[winsize] restore pid={} why={} rect={}x{}@{:?} max={} mons={:?}", std::process::id(), plan.why, plan.w, plan.h, plan.pos, plan.max, mons);
 }
 
@@ -2092,13 +4484,13 @@ fn winsize_event(w: &tauri::Window, e: &tauri::WindowEvent) {
         tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
             let off = |r: tauri::Result<bool>| r.unwrap_or(true);
             if !off(w.is_visible().map(|v| !v)) && !off(w.is_maximized()) && !off(w.is_fullscreen()) && !off(w.is_minimized()) {
-                if let Ok(r) = win_rect(w.clone()) {
+                if let Ok(r) = win_rect(w.clone(), None) {
                     WIN_TRACK.lock().unwrap_or_else(|e| e.into_inner()).see(winsize::Rect { x: r.x, y: r.y, w: r.w, h: r.h });
                 }
             }
         }
         // main thread: the cached rect (live_rect hops to the main thread and waits)
-        tauri::WindowEvent::CloseRequested { .. } => match win_rect(w.clone()) {
+        tauri::WindowEvent::CloseRequested { .. } => match win_rect(w.clone(), None) {
             Ok(r) => winsize_save(w, r, "close"),
             Err(e) => eprintln!("[winsize] save skipped: rect unreadable ({e})"),
         },
@@ -2171,14 +4563,98 @@ fn switch_ready(app: tauri::AppHandle, v: State<Vault>) {
     }
 }
 
+/// #281: map the vault-boot window (once; the caller won BOOT_GATE). Maximize first
+/// when the restored record says so, so no resize is ever on screen. The log line carries
+/// wall-clock ms (call / after show) so a startup trace can split boot time from map latency.
+fn boot_show(app: &tauri::AppHandle, why: reveal::Why) {
+    use tauri::Manager;
+    let ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let t0 = ms();
+    if let Some(w) = app.webview_windows().values().next() {
+        if BOOT_MAX.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = w.maximize();
+        }
+        let _ = w.show();
+    }
+    let t1 = ms();
+    match why {
+        reveal::Why::Ready => eprintln!("[reveal] pid={} shown: UI ready t_call_ms={} t_shown_ms={}", std::process::id(), t0, t1),
+        reveal::Why::Timeout => eprintln!(
+            "[reveal] pid={} UI did not report ready (no boot progress for {:?}, or {:?} hidden); showing anyway (fail open) t_call_ms={} t_shown_ms={}",
+            std::process::id(),
+            reveal::FALLBACK,
+            reveal::CAP,
+            t0,
+            t1
+        ),
+    }
+}
+
+/// #281: the UI has the vault in (enterVault: layout, vault theme + snippets, tree,
+/// restored tabs, the first note rendered). A switch-started window keeps its own
+/// path (switch_show / switch_ready); the picker's window was never hidden.
+#[tauri::command]
+fn boot_reveal(app: tauri::AppHandle) {
+    if !reveal::ready(&BOOT_GATE, |why| boot_show(&app, why)) && BOOT_GATE.armed() {
+        // the fail-open timer already mapped it: say when the UI WAS in (a boot trace
+        // splits a stalled boot from a slow one)
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        eprintln!("[reveal] pid={} UI ready after the fail-open show t_ready_ms={}", std::process::id(), ms);
+    }
+}
+
+/// #281: one boot step is done (main.js boot IIFE + enterVault stages): the fail-open
+/// timer restarts its stall window (reveal::Gate::progress). Cheap; the UI never awaits it.
+#[tauri::command]
+fn boot_progress() {
+    BOOT_GATE.progress();
+}
+
+/// #577: the holder's side of the raise line (vaultlock.rs). One fstat of the
+/// held lock fd per 250 ms; before this window binds a vault there is no lock
+/// and nothing to raise. Showing + focusing runs on the main thread.
+fn raise_watch(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        use tauri::Manager;
+        let mut seen = 0u64;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let st = app.state::<Vault>();
+            let Some(lk) = st.lock.get() else { continue };
+            if !lk.raise_pending(&mut seen) {
+                continue;
+            }
+            eprintln!("[vaultwin] raise: pid={} brings its window forward", std::process::id());
+            let h = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(w) = h.webview_windows().values().next() {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            });
+        }
+    });
+}
+
 /// vault_rules + the lock probe + spawn: the ONE path that starts a window on
 /// another vault, run in-process (unconfined) or by the spawner (confined).
 /// vaultbleed B: refuse up front instead of spawning a child that would refuse
 /// (and, for a switch, after this window had already exited).
 fn spawn_checked(p: &Path, sw: Option<&spawn::Switch>) -> Result<u32, String> {
-    vault_rules(p)?;
+    let p = &vault_rules(p)?; // #504: the canonical target for a linked vault
     if let Ok(c) = p.canonicalize() {
-        if vaultlock::held_in(&vaultlock::env_lock_dir(), &c) {
+        // #144 toggle 12 "Restart now": the window restarting onto its own vault still holds
+        // the lock; its child waits for it (boot) only while the pid the token names lives
+        let restart = sw.and_then(|s| spawn::restart_of(&s.token)).is_some_and(spawn::alive);
+        if !restart && vaultlock::held_in(&vaultlock::env_lock_dir(), &c) {
+            // #577: "Open in New Window" on a vault open elsewhere brings THAT window
+            // forward (vaultlock.rs, the raise line); pid 0 = no process started.
+            // A switch still refuses: this window must stay as it was.
+            if sw.is_none() && vaultlock::request_raise_in(&vaultlock::env_lock_dir(), &c).is_ok() {
+                eprintln!("[vaultwin] {} is {}: raise requested", c.display(), vaultlock::DUP_MSG);
+                return Ok(0);
+            }
             return Err(format!("{} is {}", p.display(), vaultlock::DUP_MSG));
         }
     }
@@ -2202,6 +4678,12 @@ impl spawner::Handler for LiveSpawner {
     }
     fn read_cfg(&self) -> serde_json::Value {
         cfgstore::read_value_in(&vaultlock::env_lock_dir(), &cfg_path())
+    }
+    fn upd_state(&self, ops: &[cfgstore::Op]) -> Result<(), String> {
+        cfgstore::update_state_in(&vaultlock::env_lock_dir(), &upd_state_path(), ops).map(|_| ())
+    }
+    fn read_upd_state(&self) -> serde_json::Value {
+        cfgstore::read_value_in(&vaultlock::env_lock_dir(), &upd_state_path())
     }
     fn list_dirs(&self, path: &str) -> Vec<String> {
         list_dirs_here(path)
@@ -2233,8 +4715,11 @@ fn log_spans(spans: Vec<serde_json::Value>) -> bool {
 /// settleTest): one otel span per settle, numbers only. Unset, the UI keeps no trace.
 #[tauri::command]
 fn graph_renderer_pref() -> serde_json::Value {
+    // #144 toggle 5: WebGL off (or forced off by HTML canvas / lockdown) = the 2D path, named
+    let gl = security::effective(&cfg_value()).sec.webgl;
     serde_json::json!({
-        "renderer": std::env::var("OPENSIDIAN_GRAPH_RENDERER").ok(),
+        "renderer": if gl { std::env::var("OPENSIDIAN_GRAPH_RENDERER").ok() } else { Some("2d".to_string()) },
+        "security": if gl { serde_json::Value::Null } else { security::webgl_off_text().into() },
         "lose_ctx": std::env::var_os("OPENSIDIAN_GRAPH_LOSE_CTX").is_some(),
         "settle_trace": std::env::var("OPENSIDIAN_GRAPH_SETTLE_TRACE").as_deref() == Ok("1"),
     })
@@ -2253,6 +4738,15 @@ fn graph_renderer_pref() -> serde_json::Value {
 #[tauri::command]
 fn type_probe() -> bool {
     std::env::var("OPENSIDIAN_TYPEPROBE").as_deref() == Ok("1")
+}
+
+/// #409 test-only hook, OFF unless OPENSIDIAN_MAC_CHROME=1: the UI then takes the macOS window-chrome path
+/// (html.os-mac: traffic-light insets, no own window buttons) on Linux, so a phase can measure that the
+/// Back arrow stays clear of the traffic-light rect with no mac in the rig. Inert unset, a shipped build
+/// never sets it; it changes the CLASS only (the Cmd keymap stays the platform's). Precedent: type_probe.
+#[tauri::command]
+fn mac_chrome_probe() -> bool {
+    std::env::var("OPENSIDIAN_MAC_CHROME").as_deref() == Ok("1")
 }
 
 /// themecsp RIG APPLICATOR — a test-only hook, OFF unless OPENSIDIAN_SMOKE_CSS=<path>.
@@ -2289,27 +4783,370 @@ fn save_debounce_ms() -> u64 {
 /// Deny system trees and any dot-component (hidden dirs, `..`); /workspace
 /// and $HOME stay browsable even when they sit under a denied prefix (e.g.
 /// HOME=/root). /, /home, /mnt, /media, /run/media, /tmp remain open.
+///
+/// Windows: s::canonicalize yields \\?\D:\..., whose first component is a Prefix: that is how
+/// an absolute path looks there, so it is allowed (refusing it refused every vault argument). The
+/// system trees are the Windows ones, compared case-insensitively with the \\?\ form stripped.
 fn picker_allows(p: &Path) -> bool {
+    #[cfg(unix)]
     const DENY: [&str; 8] = ["/proc", "/sys", "/dev", "/etc", "/usr", "/boot", "/root", "/var"];
     if !p.is_absolute() {
         return false;
     }
+    // macOS port: the system trees as canonicalize() spells them (/etc -> /private/etc, /var ->
+    // /private/var) plus the macOS-only ones. /private/var/folders is the per-user $TMPDIR, the
+    // twin of Linux's /tmp, which stays open like /tmp does.
+    #[cfg(target_os = "macos")]
+    {
+        const MAC_DENY: [&str; 6] = ["/private/etc", "/private/var", "/System", "/Library", "/bin", "/sbin"];
+        if MAC_DENY.iter().any(|d| p.starts_with(d)) && !p.starts_with("/private/var/folders") {
+            if let Ok(h) = std::env::var("HOME") {
+                if h.len() > 1 && p.starts_with(&h) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
     if p.components().any(|c| match c {
         Component::Normal(s) => s.to_string_lossy().starts_with('.'),
         Component::RootDir => false,
+        #[cfg(windows)]
+        Component::Prefix(_) => false,
         _ => true, // `..`, `.`, prefixes
     }) {
         return false;
     }
-    if p.starts_with("/workspace") {
-        return true;
-    }
-    if let Ok(h) = std::env::var("HOME") {
+    #[cfg(not(windows))]
+    {
+        if p.starts_with("/workspace") {
+            return true;
+        }
+        let h = user_home();
         if h.len() > 1 && p.starts_with(&h) {
             return true;
         }
     }
-    !DENY.iter().any(|d| p.starts_with(d))
+    #[cfg(windows)]
+    {
+        // 09-F4 / RC3: the deny-list is checked on the CANONICAL spelling (8.3 aliases, `/`
+        // separators and case all resolved), and only a plain local drive path gets that far:
+        // UNC, \\?\UNC, \\.\ devices and \\?\GLOBALROOT are refused before any filesystem call
+        // (a canonicalize of a UNC path is an SMB/WebDAV logon).
+        if !win_disk_path(p) || p.components().any(|c| matches!(c, Component::Normal(s) if s.to_string_lossy().contains(':'))) {
+            return false;
+        }
+        let Some(canon) = win_canonical_lower(p) else { return false };
+        let home = win_norm(&user_home());
+        if home.len() > 3 && win_under(&canon, &home) {
+            return true;
+        }
+        !win_system_trees().iter().any(|d| win_under(&canon, d))
+    }
+    #[cfg(not(windows))]
+    {
+        !DENY.iter().any(|d| p.starts_with(d))
+    }
+}
+
+/// 09-F1: the WebView2 permission gate. Without a `PermissionRequested` handler WebView2 shows its
+/// own prompt (or replays a grant it saved in the profile for http://tauri.localhost), so the
+/// Device access rows and the #136 microphone rule (devperm::decide) did not apply on Windows.
+/// This registers ONE handler per webview that classifies the request (`kind`), asks
+/// devperm::decide and writes the answer itself: Allow -> ALLOW only when the answer can be kept
+/// out of the profile (SavesInProfile = FALSE), everything else -> DENY. Ask has no native consent
+/// on Windows yet, so it is DENY (fail closed). The handler is a hand-built COM object (IUnknown +
+/// Invoke) because the WebView2 binding crate is not a direct dependency; the slot numbers are the
+/// vtable order of WebView2.h (public Microsoft headers):
+///   ICoreWebView2: 3 get_Settings .. 23 add_PermissionRequested
+///   ICoreWebView2PermissionRequestedEventArgs: 3 get_Uri, 4 get_PermissionKind,
+///     5 get_IsUserInitiated, 6 get_State, 7 put_State, 8 GetDeferral; Args2: 9/10 Handled;
+///     Args3: 11 get_SavesInProfile, 12 put_SavesInProfile
+#[cfg(windows)]
+mod wv2perm {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    type Hr = i32;
+    const S_OK: Hr = 0;
+    const E_NOINTERFACE: Hr = 0x8000_4002_u32 as i32;
+    const E_POINTER: Hr = 0x8000_4003_u32 as i32;
+
+    #[repr(C)]
+    #[derive(PartialEq, Eq, Clone, Copy, Debug)]
+    pub struct Guid {
+        d1: u32,
+        d2: u16,
+        d3: u16,
+        d4: [u8; 8],
+    }
+    pub const IID_IUNKNOWN: Guid = Guid { d1: 0, d2: 0, d3: 0, d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] };
+    /// ICoreWebView2PermissionRequestedEventHandler
+    pub const IID_HANDLER: Guid = Guid { d1: 0x15e1_c6a3, d2: 0xc72a, d3: 0x4df3, d4: [0x91, 0xd7, 0xd0, 0x97, 0xfb, 0xec, 0x6b, 0xfd] };
+    /// ICoreWebView2PermissionRequestedEventArgs3 (put_SavesInProfile). A runtime without it answers
+    /// E_NOINTERFACE and every request is then denied (no grant that could outlive the decision).
+    pub const IID_ARGS3: Guid = Guid { d1: 0xe616_70bb, d2: 0x778f, d3: 0x4ab9, d4: [0x89, 0xe4, 0x0d, 0xc2, 0x8c, 0x3b, 0xd8, 0xc8] };
+
+    // COREWEBVIEW2_PERMISSION_KIND
+    pub const K_MICROPHONE: i32 = 1;
+    pub const K_CAMERA: i32 = 2;
+    pub const K_GEOLOCATION: i32 = 3;
+    pub const K_NOTIFICATIONS: i32 = 4;
+    pub const K_CLIPBOARD_READ: i32 = 6;
+    // COREWEBVIEW2_PERMISSION_STATE
+    pub const S_ALLOW: i32 = 1;
+    pub const S_DENY: i32 = 2;
+
+    /// a WebView2 permission kind -> the devperm kind (anything not listed: Unknown = denied)
+    pub fn kind(k: i32) -> crate::devperm::Kind {
+        use crate::devperm::Kind;
+        match k {
+            K_MICROPHONE => Kind::UserMedia { audio: true, video: false, display: false },
+            K_CAMERA => Kind::UserMedia { audio: false, video: true, display: false },
+            K_GEOLOCATION => Kind::Geolocation,
+            K_NOTIFICATIONS => Kind::Notification,
+            K_CLIPBOARD_READ => Kind::Clipboard,
+            _ => Kind::Unknown,
+        }
+    }
+
+    /// the state written back: ALLOW only for Allow AND when the grant stays out of the profile
+    pub fn state(d: crate::devperm::Decision, unsaved: bool) -> i32 {
+        if d == crate::devperm::Decision::Allow && unsaved { S_ALLOW } else { S_DENY }
+    }
+
+    #[repr(C)]
+    struct Vtbl {
+        query_interface: unsafe extern "system" fn(*mut Handler, *const Guid, *mut *mut c_void) -> Hr,
+        add_ref: unsafe extern "system" fn(*mut Handler) -> u32,
+        release: unsafe extern "system" fn(*mut Handler) -> u32,
+        invoke: unsafe extern "system" fn(*mut Handler, *mut c_void, *mut c_void) -> Hr,
+    }
+
+    #[repr(C)]
+    pub struct Handler {
+        vtbl: *const Vtbl,
+        refs: AtomicU32,
+        label: String,
+    }
+
+    static VTBL: Vtbl = Vtbl { query_interface: qi, add_ref, release, invoke };
+
+    unsafe extern "system" fn qi(this: *mut Handler, iid: *const Guid, out: *mut *mut c_void) -> Hr {
+        if out.is_null() || iid.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: COM contract: `iid` and `out` are valid pointers supplied by the caller
+        unsafe {
+            if *iid == IID_IUNKNOWN || *iid == IID_HANDLER {
+                add_ref(this);
+                *out = this.cast();
+                S_OK
+            } else {
+                *out = std::ptr::null_mut();
+                E_NOINTERFACE
+            }
+        }
+    }
+    unsafe extern "system" fn add_ref(this: *mut Handler) -> u32 {
+        // SAFETY: `this` is a live Handler (COM: the caller holds a reference)
+        unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+    unsafe extern "system" fn release(this: *mut Handler) -> u32 {
+        // SAFETY: `this` is a live Handler; the last Release frees the Box made in `new`
+        unsafe {
+            let n = (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+            if n == 0 {
+                drop(Box::from_raw(this));
+            }
+            n
+        }
+    }
+
+    /// slot `n` of the COM object `obj`'s vtable
+    unsafe fn slot(obj: *mut c_void, n: usize) -> *const c_void {
+        // SAFETY: caller passes a live COM interface pointer with at least n+1 slots
+        unsafe { *(*(obj as *const *const *const c_void)).add(n) }
+    }
+
+    /// ask Args3 to keep the answer out of the profile; true only when that worked
+    unsafe fn unsaved(args: *mut c_void) -> bool {
+        type Qi = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Hr;
+        type Rel = unsafe extern "system" fn(*mut c_void) -> u32;
+        type PutBool = unsafe extern "system" fn(*mut c_void, i32) -> Hr;
+        // SAFETY: `args` is the live event-args interface WebView2 passed to Invoke
+        unsafe {
+            let q: Qi = std::mem::transmute(slot(args, 0));
+            let mut a3: *mut c_void = std::ptr::null_mut();
+            if q(args, &IID_ARGS3, &mut a3) != S_OK || a3.is_null() {
+                return false;
+            }
+            let put: PutBool = std::mem::transmute(slot(a3, 12));
+            let ok = put(a3, 0) == S_OK;
+            let rel: Rel = std::mem::transmute(slot(a3, 2));
+            rel(a3);
+            ok
+        }
+    }
+
+    unsafe extern "system" fn invoke(this: *mut Handler, _sender: *mut c_void, args: *mut c_void) -> Hr {
+        if args.is_null() {
+            return E_POINTER;
+        }
+        type GetI32 = unsafe extern "system" fn(*mut c_void, *mut i32) -> Hr;
+        type PutI32 = unsafe extern "system" fn(*mut c_void, i32) -> Hr;
+        // SAFETY: `this` is our live Handler, `args` the live event args (COM contract)
+        unsafe {
+            let get_kind: GetI32 = std::mem::transmute(slot(args, 4));
+            let put_state: PutI32 = std::mem::transmute(slot(args, 7));
+            let mut k = 0i32;
+            // a kind that cannot be read is Unknown: denied
+            let kd = if get_kind(args, &mut k) == S_OK { kind(k) } else { crate::devperm::Kind::Unknown };
+            let label = &(*this).label;
+            let (rows, lockdown) = crate::devperm::current();
+            let d = crate::devperm::decide(label, kd, rows, lockdown, std::time::Instant::now());
+            let st = state(d, d == crate::devperm::Decision::Allow && unsaved(args));
+            eprintln!("[devperm] webview2 kind {k} in {label}: {d:?} -> {}", if st == S_ALLOW { "Allow" } else { "Deny" });
+            put_state(args, st)
+        }
+    }
+
+    /// a new handler (one reference, owned by the caller)
+    pub fn new(label: &str) -> *mut Handler {
+        Box::into_raw(Box::new(Handler { vtbl: &VTBL, refs: AtomicU32::new(1), label: label.to_string() }))
+    }
+
+    /// drop the caller's reference
+    pub fn put(h: *mut Handler) -> u32 {
+        // SAFETY: `h` came from `new` and the caller still owns one reference
+        unsafe { release(h) }
+    }
+
+    /// register the gate on `core` (a raw ICoreWebView2*); Err(HRESULT) when WebView2 refused it
+    pub unsafe fn register(core: *mut c_void, label: &str) -> Result<(), Hr> {
+        type Add = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> Hr;
+        let h = new(label);
+        let mut token = 0i64;
+        // SAFETY: `core` is a live ICoreWebView2; add_PermissionRequested AddRefs the handler
+        let hr = unsafe {
+            let add: Add = std::mem::transmute(slot(core, 23));
+            add(core, h.cast(), &mut token)
+        };
+        put(h);
+        if hr == S_OK { Ok(()) } else { Err(hr) }
+    }
+
+    /// install the gate on the window's webview, then `done` (on the UI thread). A webview the gate
+    /// could not be registered on never runs `done` (the recorder start then fails closed).
+    pub fn install_then<R: tauri::Runtime>(w: &tauri::WebviewWindow<R>, done: impl FnOnce() + Send + 'static) {
+        let label = w.label().to_string();
+        let r = w.with_webview(move |pw| {
+            use windows::core::Interface;
+            // SAFETY: UI thread (with_webview); the controller and its webview are alive for the call
+            let core = unsafe { pw.controller().CoreWebView2() };
+            match core {
+                Ok(core) => match unsafe { register(core.as_raw(), &label) } {
+                    Ok(()) => {
+                        eprintln!("[devperm] {label}: webview2 permission gate connected");
+                        done();
+                    }
+                    Err(hr) => eprintln!("[devperm] {label}: webview2 permission gate NOT connected (0x{hr:08x})"),
+                },
+                Err(e) => eprintln!("[devperm] {label}: no CoreWebView2 ({e})"),
+            }
+        });
+        if let Err(e) = r {
+            eprintln!("[devperm] gate not installed: {e}");
+        }
+    }
+}
+
+/// RC3: `p` is a plain local drive path, `X:\...` or `\\?\X:\...`: no UNC (`\\host\share`,
+/// `\\?\UNC\...`), no device namespace (`\\.\`), no other verbatim root (`\\?\GLOBALROOT`,
+/// `\\?\Volume{..}`), no drive-relative `X:foo`. Purely lexical: it touches nothing.
+#[cfg(windows)]
+fn win_disk_path(p: &Path) -> bool {
+    use std::path::Prefix;
+    let mut c = p.components();
+    matches!(c.next(), Some(Component::Prefix(px)) if matches!(px.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        && matches!(c.next(), Some(Component::RootDir))
+}
+
+/// a path string as compared on Windows: `\\?\` stripped, `/` -> `\`, ASCII-lowercased, no
+/// trailing separator (except the drive root's)
+#[cfg(any(windows, test))]
+fn win_norm(s: &str) -> String {
+    let s = s.strip_prefix(r"\\?\").unwrap_or(s).replace('/', "\\").to_ascii_lowercase();
+    let t = s.trim_end_matches('\\');
+    if t.len() == 2 && t.ends_with(':') { format!("{t}\\") } else { t.to_string() }
+}
+
+/// `p` is `d` or lies below it (component-wise, both already win_norm'ed)
+#[cfg(any(windows, test))]
+fn win_under(p: &str, d: &str) -> bool {
+    if d.is_empty() {
+        return false;
+    }
+    p == d || p.strip_prefix(d).is_some_and(|r| d.ends_with('\\') || r.starts_with('\\'))
+}
+
+/// the canonical, win_norm'ed form of a disk path: the longest existing ancestor is canonicalized
+/// (long names, real case) and the not-yet-existing rest appended. None when a symbolic link sits
+/// on the way (its target could be a UNC share: following it IS the network logon) or when
+/// canonicalize lands off a local drive.
+#[cfg(windows)]
+fn win_canonical_lower(p: &Path) -> Option<String> {
+    let mut acc = PathBuf::new();
+    for c in p.components() {
+        acc.push(c.as_os_str());
+        if !matches!(c, Component::Normal(_)) {
+            continue; // the drive root itself (a bare `C:` would be the drive's current directory)
+        }
+        match fs::symlink_metadata(&acc) {
+            Ok(m) if m.file_type().is_symlink() => return None,
+            Ok(_) => {}
+            Err(_) => break, // the rest does not exist yet
+        }
+    }
+    let mut base = p.to_path_buf();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(mut c) = base.canonicalize() {
+            if !win_disk_path(&c) {
+                return None;
+            }
+            for r in rest.iter().rev() {
+                c.push(r);
+            }
+            return Some(win_norm(&c.to_string_lossy()));
+        }
+        match base.file_name() {
+            Some(n) => rest.push(n.to_os_string()),
+            None => return Some(win_norm(&p.to_string_lossy())), // nothing exists (no such drive)
+        }
+        if !base.pop() {
+            return Some(win_norm(&p.to_string_lossy()));
+        }
+    }
+}
+
+/// the system trees a vault may not be: the fixed C: spellings plus wherever this machine's
+/// environment says Windows and the program folders are (a system drive other than C:)
+#[cfg(windows)]
+fn win_system_trees() -> Vec<String> {
+    let mut v: Vec<String> = [r"C:\Windows", r"C:\Program Files", r"C:\Program Files (x86)", r"C:\ProgramData"].iter().map(|s| win_norm(s)).collect();
+    for k in ["SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "CommonProgramFiles"] {
+        if let Some(e) = std::env::var_os(k) {
+            let e = PathBuf::from(e);
+            if win_disk_path(&e) {
+                let n = e.canonicalize().map(|c| win_norm(&c.to_string_lossy())).unwrap_or_else(|_| win_norm(&e.to_string_lossy()));
+                if n.len() > 3 && !v.contains(&n) {
+                    v.push(n);
+                }
+            }
+        }
+    }
+    v
 }
 
 /* ---- vaultarg: `opensidian <dir>` opens <dir> (contract docs/vaultarg/README.md) ----
@@ -2317,15 +5154,222 @@ fn picker_allows(p: &Path) -> bool {
    then the SAME rules the picker's pick_vault applies (vault_rules). Resolved in
    main() BEFORE sandbox::enforce so landlock confines to the argument's vault. */
 
-/// the checks pick_vault applies to a path, shared with the argv boot (README §4)
-fn vault_rules(p: &Path) -> Result<(), String> {
+/// the checks pick_vault applies to a path, shared with the argv boot (README §4).
+/// Returns the path every later step uses: `p` itself for a plain vault, the CANONICAL
+/// target for a symlinked / mounted one (#504: only that is bound, locked, confined).
+fn vault_rules(p: &Path) -> Result<PathBuf, String> {
+    vault_rules_with(p, linked_vaults_allowed())
+}
+
+fn vault_rules_with(p: &Path, allow_linked: bool) -> Result<PathBuf, String> {
     if !picker_allows(p) {
         return Err(format!("not allowed as a vault: {}", p.display())); // S4
     }
     if !p.is_dir() {
         return Err(format!("not a directory: {}", p.display()));
     }
+    link_gate(p, allow_linked)
+}
+
+/* ---- #504: Settings › Security › Open symlinked or mounted vaults (security.rs linkedVaults,
+   default OFF). Linux only: there a vault reached through a symlink, or lying on a drive under
+   /run/media, /media or /mnt, is refused while the setting is off. On, the path is resolved ONCE
+   and the canonical target is what gets bound, locked and confined (sandbox::enforce, Landlock):
+   the symlink path itself is never used again, so swapping the link afterwards changes nothing.
+   Threats (READY-fs.txt #504): T1 swap between check and bind -> the target is re-resolved and
+   must be its own canonical form; T2 a target another user can change -> refused unless the
+   target is owned by us or root, not world-writable, and no ancestor is world-writable without
+   the sticky bit or owned by another user. Symlinks INSIDE a vault keep vaultfs' rules (O_NOFOLLOW).
+   macOS / Windows: canonicalize() rewrites ordinary paths there (/tmp -> /private/tmp, \\?\D:\),
+   so the gate is off and today's rules stand. */
+#[cfg(target_os = "linux")]
+const MOUNT_ROOTS: [&str; 3] = ["/run/media", "/media", "/mnt"];
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkKind {
+    Plain,
+    /// the path as named differs from where it resolves (a symlink somewhere in it)
+    Linked,
+    /// the resolved directory lies under a mount root (/run/media, /media, /mnt)
+    Mounted,
+}
+
+/// `p` absolute, with `.` dropped and `..` taken lexically (no file system access)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn lexical_abs(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+/// pure: how the named path `raw` relates to its canonical form `canon`
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn vault_link_kind(raw: &Path, canon: &Path) -> LinkKind {
+    if lexical_abs(raw) != canon {
+        return LinkKind::Linked;
+    }
+    #[cfg(target_os = "linux")]
+    if MOUNT_ROOTS.iter().any(|r| canon.starts_with(r)) {
+        return LinkKind::Mounted;
+    }
+    LinkKind::Plain
+}
+
+/// Inside a user namespace that does not map root (Flatpak, bwrap) a root-owned folder such as
+/// /run/media shows the kernel overflow uid (65534). Some(that uid) there, None in the initial
+/// namespace (uid_map "0 0 4294967295"). Operator decision #504 (B): it counts as root for
+/// PARENT folders only; the vault folder itself must still be ours (residual: an unmapped other
+/// user's parent folder looks the same — Flatpak exposes only what the user granted).
+#[cfg(target_os = "linux")]
+fn userns_overflow_uid() -> Option<u32> {
+    let map = fs::read_to_string("/proc/self/uid_map").ok()?;
+    if map.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"] {
+        return None;
+    }
+    Some(fs::read_to_string("/proc/sys/kernel/overflowuid").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(65534))
+}
+
+/// T2 owner rule (pure): the vault folder must be ours or root's; a PARENT may also show the
+/// namespace overflow uid (an unmapped owner, see userns_overflow_uid)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linked_owner_ok(owner: u32, euid: u32, ns_overflow: Option<u32>, is_parent: bool) -> bool {
+    owner == euid || owner == 0 || (is_parent && ns_overflow == Some(owner))
+}
+
+/// T2 mode rule (pure), bot review #585: "it must not be writable by other users" (locales
+/// sec-linkedvaults-desc). World write is refused; GROUP write too, unless the group is the
+/// user's own private group (`group_private`, see user_private_group). A PARENT with the sticky
+/// bit is fine either way: other writers cannot rename or replace an entry they do not own.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linked_mode_ok(mode: u32, group_private: impl FnOnce() -> bool, is_parent: bool) -> bool {
+    if is_parent && mode & 0o1000 != 0 {
+        return true;
+    }
+    mode & 0o002 == 0 && (mode & 0o020 == 0 || group_private())
+}
+
+/// UPG rule (pure): a group only the user can be in — named like the user, no other member.
+/// (Fedora's /etc/profile and Debian's USERGROUPS_ENAB set umask 002 exactly for such a group.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn private_group_rule(user: &[u8], group: &[u8], members: &[&[u8]]) -> bool {
+    !user.is_empty() && group == user && members.iter().all(|m| *m == user)
+}
+
+/// is `gid` the private group of user `euid` (NSS: passwd + group)? Any lookup failure = no.
+/// The user's own primary gid must be `gid` (a UPG is the user's primary group). Residual: another
+/// account whose PRIMARY gid is this group is not listed in its members; finding it needs a full
+/// passwd enumeration (getpwent: not thread-safe, unreliable over LDAP/SSSD) and setting it up takes root.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn user_private_group(gid: u32, euid: u32) -> bool {
+    #[cfg(test)]
+    if let Some(b) = LINKED_GROUP_PRIVATE.with(|c| c.get()) {
+        return b;
+    }
+    use std::ffi::CStr;
+    let mut pbuf = vec![0 as libc::c_char; 16 * 1024];
+    let mut gbuf = vec![0 as libc::c_char; 256 * 1024];
+    // SAFETY: zeroed passwd/group are valid out-params; the _r calls write only into them and the
+    // buffers (lengths passed); the pointers read below come from those calls and point into the
+    // buffers, which outlive every use; gr_mem is a NULL-terminated array (POSIX).
+    unsafe {
+        let (mut pw, mut pr): (libc::passwd, *mut libc::passwd) = (std::mem::zeroed(), std::ptr::null_mut());
+        if libc::getpwuid_r(euid, &mut pw, pbuf.as_mut_ptr(), pbuf.len(), &mut pr) != 0 || pr.is_null() || pw.pw_name.is_null() || pw.pw_gid != gid {
+            return false;
+        }
+        let (mut gr, mut grp): (libc::group, *mut libc::group) = (std::mem::zeroed(), std::ptr::null_mut());
+        if libc::getgrgid_r(gid, &mut gr, gbuf.as_mut_ptr(), gbuf.len(), &mut grp) != 0 || grp.is_null() || gr.gr_name.is_null() {
+            return false;
+        }
+        let mut members: Vec<&[u8]> = Vec::new();
+        let mut m = gr.gr_mem;
+        while !m.is_null() && !(*m).is_null() {
+            members.push(CStr::from_ptr(*m).to_bytes());
+            m = m.add(1);
+        }
+        private_group_rule(CStr::from_ptr(pw.pw_name).to_bytes(), CStr::from_ptr(gr.gr_name).to_bytes(), &members)
+    }
+}
+
+/// T2: may another (non-root) user change what `canon` is or holds? canon has no symlinks left.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linked_target_safe(canon: &Path, euid: u32, ns_overflow: Option<u32>) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(canon).map_err(|e| format!("{}: {e}", canon.display()))?;
+    if !linked_owner_ok(m.uid(), euid, ns_overflow, false) || !linked_mode_ok(m.mode(), || user_private_group(m.gid(), euid), false) {
+        return Err(format!("not opened: {} can be changed by another user", canon.display()));
+    }
+    for a in canon.ancestors().skip(1) {
+        // tests: the dirs ABOVE the test's own temp base belong to the host (a CI or sandbox /tmp
+        // need not be root-owned); production always walks up to /
+        #[cfg(test)]
+        if LINKED_TRUST_ABOVE.with(|t| t.borrow().as_deref().is_some_and(|b| b.starts_with(a) && b != a)) {
+            break;
+        }
+        let m = fs::metadata(a).map_err(|e| format!("{}: {e}", a.display()))?;
+        if !linked_owner_ok(m.uid(), euid, ns_overflow, true) || !linked_mode_ok(m.mode(), || user_private_group(m.gid(), euid), true) {
+            return Err(format!("not opened: {} (above {}) can be changed by another user", a.display(), canon.display()));
+        }
+    }
     Ok(())
+}
+
+/// the #504 gate on a path that passed S4 + is_dir: Ok(path to use) or the refusal
+fn link_gate(p: &Path, allow: bool) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let canon = p.canonicalize().map_err(|e| format!("{}: {e}", p.display()))?;
+        if vault_link_kind(p, &canon) == LinkKind::Plain {
+            return Ok(p.to_path_buf());
+        }
+        if !allow {
+            return Err(format!("not allowed as a vault: {} {}", p.display(), security::named("linkedVaults")));
+        }
+        // ON: the TARGET must pass the same S4 rules (a link to /etc stays refused)
+        if !picker_allows(&canon) || !canon.is_dir() {
+            return Err(format!("not allowed as a vault: {}", canon.display()));
+        }
+        // T1: resolve again; anything but a fixed point means the path moved under us
+        if canon.canonicalize().ok().as_deref() != Some(canon.as_path()) {
+            return Err(format!("not opened: {} changed while it was being opened", p.display()));
+        }
+        // SAFETY: geteuid has no preconditions and cannot fail
+        linked_target_safe(&canon, unsafe { libc::geteuid() }, userns_overflow_uid())?;
+        Ok(canon)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = allow;
+        Ok(p.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// tests: the linkedVaults value vault_rules sees (never the user's real config)
+    static LINKED_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// tests: linked_target_safe checks the test's temp base and below, not the host's dirs above it
+    static LINKED_TRUST_ABOVE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// tests: Some(b) = is the folder's group the user's own private group (instead of the NSS lookup)
+    static LINKED_GROUP_PRIVATE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// the EFFECTIVE linkedVaults value (lockdown forces it off)
+fn linked_vaults_allowed() -> bool {
+    #[cfg(test)]
+    return LINKED_TEST.with(|c| c.get());
+    #[cfg(not(test))]
+    security::effective(&cfg_value()).sec.linked_vaults
 }
 
 /// README §1: flags (leading '-') are ignored; the FIRST other arg is the
@@ -2357,11 +5401,31 @@ fn resolve_vault_arg(a: &std::ffi::OsStr) -> Result<PathBuf, String> {
         std::io::ErrorKind::NotFound => "does not exist".to_string(),
         _ => e.to_string(),
     })?;
-    vault_rules(&p)?;
+    vault_rules(&p)?; // S4 on the target, as before (+ #504: a mounted target)
+    // #504: the path as TYPED (a symlink anywhere in it) is gated before the canonical one is used
+    let raw = Path::new(s);
+    let raw = if raw.is_absolute() { raw.to_path_buf() } else { std::env::current_dir().map_err(|e| e.to_string())?.join(raw) };
+    link_gate(&raw, linked_vaults_allowed())?;
     if !sandbox::allows(&p) {
         return Err("outside the sandbox".into());
     }
-    Ok(p)
+    Ok(shown_vault_path(p)) // Windows: D:\notes, not \\?\D:\notes (the same directory)
+}
+
+/// #504: the last vault (config) passes the same link gate as a picked one; refused = the
+/// picker opens with the reason (an older build may have saved a symlinked path)
+fn last_vault_gate(p: PathBuf) -> Option<PathBuf> {
+    match link_gate(&p, linked_vaults_allowed()) {
+        Ok(c) => Some(c),
+        Err(r) => {
+            let m = format!("last vault not opened: {r}");
+            eprintln!("opensidian: {m}");
+            if let Ok(mut g) = BOOT_NOTICE.lock() {
+                *g = Some(m);
+            }
+            None
+        }
+    }
 }
 
 /// the one-shot in-app reason for a rejected vault argument (README §5)
@@ -2404,7 +5468,80 @@ fn argv_vault(args: &[std::ffi::OsString], env_set: bool) -> Option<PathBuf> {
 
 #[tauri::command]
 fn home_dir() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| "/".into())
+    user_home()
+}
+
+/// Windows: ask for a folder with the system's own dialog (pick_win.rs), modal
+/// to this window. Ok(None) = cancelled. The answer is only a PROPOSAL: the
+/// page hands it to pick_vault / create_vault, where the vault rules decide.
+/// Elsewhere the in-app list is the picker; the page never calls this there
+/// (ui/main.js OS_WIN).
+#[tauri::command]
+async fn pick_folder(win: tauri::Window, title: Option<String>, start: Option<String>) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        // 05-F1 / 08-F5: nothing the caller sends reaches the shell unchecked. The title is one of
+        // the page's two fixed strings (a plugin cannot word a system dialog); the start folder
+        // must be a plain local `X:\...` directory, checked lexically BEFORE any filesystem call
+        // (SHCreateItemFromParsingName binds a UNC / WebDAV / shell: name, which is a network
+        // logon before the dialog exists), and is dropped once community code ran in this page.
+        // One dialog at a time.
+        static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        struct Slot;
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        if OPEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err("a folder dialog is already open".into());
+        }
+        let slot = Slot;
+        let owner = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        let title = pick_title(title.as_deref()).to_string();
+        let tainted = security::REALM_PLUGIN.load(std::sync::atomic::Ordering::SeqCst);
+        let start = start.filter(|s| !tainted && pick_start_ok(s));
+        let r = tauri::async_runtime::spawn_blocking(move || pick_win::pick_folder(owner, title, start)).await.map_err(|e| e.to_string());
+        drop(slot);
+        r?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (win, title, start);
+        Err("no system folder dialog on this platform".into())
+    }
+}
+
+/// 05-F1: the folder dialog's title, from the page's two fixed strings only
+#[cfg(any(windows, test))]
+fn pick_title(t: Option<&str>) -> &'static str {
+    match t {
+        Some("Choose where to create the vault") => "Choose where to create the vault",
+        Some("Open folder as vault") => "Open folder as vault",
+        _ => "Choose a folder",
+    }
+}
+
+/// 05-F1 / 08-F5, lexical half: `X:\...` with nothing a shell parser would read as a network,
+/// device, stream or namespace name (`\\`, `/`, a second `:`, wildcards, controls). Touches nothing.
+#[cfg(any(windows, test))]
+fn pick_start_lexical(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b[2] == b'\\'
+        && !s[2..].contains([':', '/', '*', '?', '"', '<', '>', '|'])
+        && !s.contains(r"\\")
+        && !s.chars().any(|c| c.is_control())
+}
+
+/// the folder dialog's start folder: lexically a local drive path, no symbolic link on the way
+/// (its target could be a share), and an existing directory
+#[cfg(windows)]
+fn pick_start_ok(s: &str) -> bool {
+    let p = Path::new(s);
+    pick_start_lexical(s) && win_disk_path(p) && win_canonical_lower(p).is_some() && p.is_dir()
 }
 
 /// S1: the only way an external URL leaves the app — the webview never
@@ -2414,19 +5551,209 @@ fn check_external(url: &str) -> Result<(), String> {
     if ext_ok(url, false) { Ok(()) } else { Err(format!("blocked scheme: {url}")) }
 }
 
+/* #144 toggle 3: while offline mode is on, a link still opens in the system browser
+   (operator decision) — after a NATIVE confirm naming the toggle, so a plugin calling this
+   command cannot open the browser silently. Online: exactly today's behaviour, no question. */
 #[tauri::command]
-fn open_external(url: String) -> Result<(), String> {
+async fn open_external(win: tauri::Window, url: String) -> Result<(), String> {
+    check_external(&url)?;
+    if let Err(e) = net_allowed("open in browser") {
+        let slot = consent::admit()?;
+        if !consent::ask(slot, win, consent::Kind::OfflineOpen, consent::offline_open_question(&url)).await? {
+            eprintln!("[sec] open_external while offline: cancelled");
+            return Err(e);
+        }
+    }
+    open_external_now(url)
+}
+
+/// Windows: ShellExecuteW, the URL one LPCWSTR parameter, never a cmd.exe command line (&, `|` and
+/// quotes in a note link cannot be re-parsed as a command).
+#[cfg(windows)]
+fn open_external_now(url: String) -> Result<(), String> {
+    check_external(&url)?;
+    // 06-W6-5: the handler's "%1" is the only quoting, so a quote, space or control character
+    // could split the argument (mailto: -> classic Outlook `/m "%1"`): refused, and http(s) goes
+    // out re-serialised by the URL parser
+    if !win_url_clean(&url) {
+        return Err(format!("not a clean URL (quote, space or control character): {url}"));
+    }
+    let l = url.to_ascii_lowercase();
+    let url = if l.starts_with("http://") || l.starts_with("https://") { tauri::Url::parse(&url).map_err(|e| e.to_string())?.to_string() } else { url };
+    win_shell_execute(std::ffi::OsStr::new(&url), "open")
+}
+
+/// Open a path or URL with the Windows shell (no cmd.exe command line).
+#[cfg(windows)]
+fn win_shell_execute(target: &std::ffi::OsStr, op: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(hwnd: *mut core::ffi::c_void, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
+    }
+    let wide = |s: &std::ffi::OsStr| {
+        let mut v: Vec<u16> = s.encode_wide().collect();
+        v.push(0);
+        v
+    };
+    let (file, operation) = (wide(target), wide(std::ffi::OsStr::new(op)));
+    // 06-W6-6: on its own thread with COM initialised single-threaded (what the ShellExecute docs
+    // ask for: handlers and shell extensions may be COM objects), never on an async worker.
+    // SAFETY: NUL-terminated wide strings outlive the call; the unused arguments are null.
+    let r = win_sta(move || unsafe { ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1 /* SW_SHOWNORMAL */) })?;
+    // ShellExecute returns a value > 32 on success.
+    if (r as usize) <= 32 {
+        return Err(format!("ShellExecuteW: {r}"));
+    }
+    Ok(())
+}
+
+/// 06-W6-6: run `f` on a fresh thread that has called
+/// CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE), as the ShellExecute docs
+/// require, and wait for it. COM that cannot be initialised is an Err, never a call without it.
+#[cfg(windows)]
+fn win_sta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut core::ffi::c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    std::thread::Builder::new()
+        .name("os-shell-sta".into())
+        .spawn(move || {
+            // SAFETY: plain Win32 call on this thread, reserved pointer null
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+            if hr < 0 {
+                return Err(format!("CoInitializeEx: {hr:#x}"));
+            }
+            let out = f();
+            // SAFETY: balances the successful CoInitializeEx above, on the same thread
+            unsafe { CoUninitialize() };
+            Ok(out)
+        })
+        .map_err(|e| e.to_string())?
+        .join()
+        .map_err(|_| "shell thread panicked".to_string())?
+}
+
+/// 06-W6-2: file types Windows' "open" verb RUNS (or that make Explorer, mmc, mshta, WSH, the
+/// installer, a mount or a remote connection act on attacker-written bytes) instead of showing
+/// them. A vault file of one of these types is never handed to ShellExecute; the app's own PATHEXT
+/// is added at run time (win_shell_ext_ok).
+#[cfg(any(windows, test))]
+const WIN_RUNS: &[&str] = &[
+    "exe", "com", "bat", "cmd", "scr", "pif", "cpl", "msc", "msi", "msp", "mst", "hta", "js", "jse", "vbs", "vbe", "vb", "wsf", "wsh", "ws", "wsc", "sct",
+    "ps1", "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "psd1", "psm1", "lnk", "url", "website", "appref-ms", "application", "xbap", "gadget",
+    "settingcontent-ms", "library-ms", "search-ms", "searchconnector-ms", "reg", "inf", "scf", "shb", "shs", "jar", "diagcab", "diagpkg", "msix",
+    "msixbundle", "appx", "appxbundle", "appinstaller", "chm", "hlp", "iso", "img", "vhd", "vhdx", "rdp", "theme", "themepack", "deskthemepack", "xll",
+    "dll", "ocx", "sys", "drv", "job", "ins", "isp", "py", "pyw", "pyz", "pyzw", "pl", "rb", "sh", "msh", "msh1", "msh2", "mshxml", "msh1xml", "msh2xml",
+    "cer", "crt", "der", "p7b", "p7c", "pfx", "p12", "mof", "plg", "ade", "adp", "mda", "mdb", "mde", "mdt", "mdw", "mdz", "accde", "accdr", "accda",
+];
+
+/// 06-W6-2: a name ShellExecute may open: its type is not one that runs. Windows drops trailing
+/// dots and spaces when it resolves a name (`x.lnk. ` IS x.lnk), so they are dropped here first;
+/// an alternate stream (`x.txt:y.exe`) is refused outright.
+#[cfg(any(windows, test))]
+fn win_shell_ext_ok_in(name: &str, pathext: &str) -> bool {
+    if name.contains(':') {
+        return false;
+    }
+    let n = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    let Some((_, ext)) = n.rsplit_once('.') else { return true };
+    let ext = ext.trim();
+    !WIN_RUNS.contains(&ext) && !pathext.to_ascii_lowercase().split(';').any(|p| p.trim_start_matches('.') == ext && !ext.is_empty())
+}
+
+#[cfg(windows)]
+fn win_shell_ext_ok(name: &str) -> bool {
+    win_shell_ext_ok_in(name, &std::env::var("PATHEXT").unwrap_or_default())
+}
+
+/// 06-W6-5: a URL handed to ShellExecute is substituted into the handler's registered command
+/// line ("%1"), so nothing in it may end or split an argument: no quote, no whitespace, no
+/// control character. http(s) must also parse as a URL.
+#[cfg(any(windows, test))]
+fn win_url_clean(u: &str) -> bool {
+    if u.is_empty() || u.chars().any(|c| c == '"' || c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let l = u.to_ascii_lowercase();
+    if l.starts_with("http://") || l.starts_with("https://") {
+        return tauri::Url::parse(u).is_ok();
+    }
+    l.starts_with("mailto:")
+}
+
+/// 06-W6-1 / 06-W6-2 / 06-W6-5: what desk_shell may hand to ShellExecute on Windows, decided on
+/// the plugin's own string BEFORE desk_proc::shell_prepare (whose canonicalize of a UNC or WebDAV
+/// name is an NTLM logon to that host, before any dialog and past the network toggles):
+///   external: http/https/mailto only, clean (win_url_clean); every other scheme (file:,
+///             search-ms:, ms-*:, a drive letter read as a scheme ...) is refused.
+///   path / reveal / vault: a plain local drive path (no UNC, \\?\UNC, \\.\, GLOBALROOT, no
+///             stream), no symbolic link on the way (its target could be a share), and not a type
+///             that runs (WIN_RUNS, PATHEXT).
+#[cfg(windows)]
+fn win_shell_gate(root: &Path, op: &str, target: &str) -> Result<(), String> {
+    match op {
+        "external" => {
+            let scheme = target.split(':').next().unwrap_or("").to_ascii_lowercase();
+            if !matches!(scheme.as_str(), "http" | "https" | "mailto") {
+                return Err(format!("EPERM: on Windows only http(s) and mailto URLs are opened: {target}"));
+            }
+            if !win_url_clean(target) {
+                return Err(format!("EINVAL: not a clean URL (quote, space or control character): {target}"));
+            }
+            Ok(())
+        }
+        "path" | "reveal" | "vault" => {
+            let p = if op == "vault" { root.join(target) } else { desk_proc::map_cwd(root, Some(target)) };
+            if !win_disk_path(&p) || p.components().any(|c| matches!(c, Component::Normal(s) if s.to_string_lossy().contains(':'))) {
+                return Err(format!("EPERM: not a local drive path: {target}"));
+            }
+            if win_canonical_lower(&p).is_none() {
+                return Err(format!("EPERM: a symbolic link is on the way: {target}"));
+            }
+            let opened = if op == "reveal" { p.parent().map(Path::to_path_buf).unwrap_or(p) } else { p };
+            match opened.file_name() {
+                Some(n) if !win_shell_ext_ok(&n.to_string_lossy()) => Err(format!("EPERM: this type of file runs a program when opened: {target}")),
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()), // shell_target refuses an unknown op
+    }
+}
+
+/// the same rule once more on the exact string ShellExecute gets (t.arg: the canonical path, or
+/// the URL), right before the call
+#[cfg(windows)]
+fn win_exec_target_ok(arg: &str) -> Result<(), String> {
+    let l = arg.to_ascii_lowercase();
+    let ok = if l.starts_with("http://") || l.starts_with("https://") || l.starts_with("mailto:") {
+        win_url_clean(arg)
+    } else {
+        let p = Path::new(arg);
+        win_disk_path(p) && p.file_name().map_or(true, |n| win_shell_ext_ok(&n.to_string_lossy()))
+    };
+    if ok { Ok(()) } else { Err(format!("EPERM: not opened: {arg}")) }
+}
+
+#[cfg(unix)]
+fn open_external_now(url: String) -> Result<(), String> {
     check_external(&url)?;
     // std::process::Command only — no shell, no opener plugin. Missing xdg-open
     // (headless smoke, minimal hosts) is a plain Err, never a fallback.
-    std::process::Command::new("xdg-open")
+    // macOS: /usr/bin/open hands the URL to the default browser (Launch Services)
+    let opener = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
+    std::process::Command::new(opener)
         .arg(&url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("xdg-open: {e}"))
+        .map_err(|e| format!("{opener}: {e}"))
 }
 
 #[tauri::command]
@@ -2449,10 +5776,13 @@ fn list_dirs_here(path: &str) -> Vec<String> {
         if !picker_allows(Path::new(&path)) {
             return vec![]; // S4: the picker just shows ".." there
         }
+        // #504: a symlinked folder is listed only while Open symlinked or mounted vaults is on
+        let links = cfg!(not(target_os = "linux")) || linked_vaults_allowed();
         let mut v: Vec<String> = fs::read_dir(path)
             .into_iter()
             .flatten()
             .flatten()
+            .filter(|e| links || !e.file_type().is_ok_and(|t| t.is_symlink()))
             .filter(|e| e.path().is_dir())
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|n| !n.starts_with('.'))
@@ -2510,6 +5840,14 @@ fn linkify(buf: &str, notes: &[String], imgs: &[String], reading: bool, urls: bo
             tagify_urls(&rest[..i - 1], urls, evs);
             let alt = if alias.is_empty() { note } else { alias };
             evs.push(Event::Html(pdf_html(imgs, note, anchor, alt).into()));
+            rest = &rest[i + 2 + j + 2..];
+            continue;
+        }
+        // #116 `![[Recording 20261115.webm]]`: an audio player (no anchor form), ui/editor.js fills it
+        if i > 0 && rest.as_bytes()[i - 1] == b'!' && anchor.is_empty() && is_audio_target(note) {
+            tagify_urls(&rest[..i - 1], urls, evs);
+            let alt = if alias.is_empty() { note } else { alias };
+            evs.push(Event::Html(audio_html(note, alt).into()));
             rest = &rest[i + 2 + j + 2..];
             continue;
         }
@@ -2780,6 +6118,37 @@ impl<'a> TaskScan<'a> {
     }
 }
 
+/// #533: the note's frontmatter, blanked for the markdown parser: a "---" FIRST line up to the next "---"
+/// or "..." line (trailing spaces/tabs allowed, the rule of ui/props-model.js parse) becomes empty lines,
+/// so it renders to nothing and every later line keeps its number. pulldown-cmark's own metadata blocks
+/// (ENABLE_YAML_STYLE / PLUSES_DELIMITED) are OFF: they also opened at a "---" pair LATER in the note,
+/// which swallowed a thematic break, a setext heading's text and the break after it.
+/// An unclosed top "---" is not frontmatter: it stays a thematic break.
+fn blank_frontmatter(src: &str) -> std::borrow::Cow<'_, str> {
+    let is = |l: &str, m: &str| l.trim_end_matches(['\n', '\r', ' ', '\t']) == m;
+    let mut lines = src.split_inclusive('\n');
+    match lines.next() {
+        Some(first) if is(first, "---") => {}
+        _ => return std::borrow::Cow::Borrowed(src),
+    }
+    let mut n = 1usize;
+    for l in lines {
+        n += 1;
+        if is(l, "---") || is(l, "...") {
+            let mut end = 0usize;
+            for l in src.split_inclusive('\n').take(n) {
+                end += l.len();
+            }
+            let mut out = "\n".repeat(n);
+            if !src[..end].ends_with('\n') {
+                out.pop(); // the closer is the last line, without a newline
+            }
+            out.push_str(&src[end..]);
+            return std::borrow::Cow::Owned(out);
+        }
+    }
+    std::borrow::Cow::Borrowed(src)
+}
 /// deep-tasks QE16: Obsidian comments `%%...%%` (inline or across lines) render as
 /// nothing in the reading view and in a plugin's MarkdownRenderer.render — stock shows
 /// a tasks group heading "%%3%%Normal priority" as "Normal priority". The comment's
@@ -2882,6 +6251,150 @@ fn render_with(content: &str, notes: &[String], imgs: &[String], reading: bool) 
     render_with_br(content, notes, imgs, reading, false)
 }
 
+/// #348: Obsidian's `==highlight==` renders as `<mark>` in the reading view (stock DOM:
+/// a bare `<mark>`, painted by `--text-highlight-bg`). pulldown-cmark has no such syntax,
+/// so this pass runs over the FINAL event list (after linkify), splitting Text events.
+/// Rules mirror our live-preview inline scanner (ui/editor.js `["==", "hl", "mark"]`):
+/// an opener `==` is followed by a non-space, its closer is the FIRST later `==` and must
+/// follow a non-space (else the opener is given up and that `==` may open instead), and
+/// the content is never empty (`====` stays literal). Unmatched `==` stays literal text.
+/// A pair only forms at one inline depth inside one block (so `<mark>` always nests
+/// well-formed: `==a **b** c==` wraps the strong, `**==a** b==` does not pair), and never
+/// inside code: code spans are their own events, code/metadata block Text is skipped.
+fn mark_highlights(evs: Vec<Event<'_>>) -> Vec<Event<'_>> {
+    // an Html event that is block structure (callout frame, embed div, paragraph seam)
+    fn html_block(h: &str) -> bool {
+        h.contains("<div") || h.contains("</div") || h.contains("<p>") || h.contains("</p>")
+    }
+    // an ext / internal md-link anchor opened by render_with_br (closed by its own "</a>" event)
+    fn html_a_open(h: &str) -> bool {
+        h.starts_with("<a ") && !h.contains("</a>")
+    }
+    // does the neighbour event put a non-space right against a `==` sitting at a Text edge
+    fn atom(ev: Option<&Event>, at_start: bool) -> bool {
+        match ev {
+            Some(Event::Text(n)) => {
+                let c = if at_start { n.chars().next() } else { n.chars().next_back() };
+                c.is_some_and(|c| !c.is_whitespace())
+            }
+            Some(Event::Code(_) | Event::InlineMath(_)) => true,
+            Some(Event::Html(h)) => !html_block(h),
+            Some(Event::Start(_)) => at_start,
+            Some(Event::End(_)) => !at_start,
+            _ => false,
+        }
+    }
+    fn inline_start(t: &Tag) -> bool {
+        matches!(t, Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Superscript | Tag::Subscript)
+    }
+    fn inline_end(t: &TagEnd) -> bool {
+        matches!(t, TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Superscript | TagEnd::Subscript)
+    }
+    // (event index, byte offset of the `==`, is opener)
+    let mut cuts: Vec<(usize, usize, bool)> = Vec::new();
+    let mut open: Vec<Option<(usize, usize)>> = vec![None];
+    let mut code = false;
+    for (k, ev) in evs.iter().enumerate() {
+        match ev {
+            Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_)) => {
+                code = true;
+                open = vec![None];
+            }
+            Event::End(TagEnd::CodeBlock | TagEnd::MetadataBlock(_)) => {
+                code = false;
+                open = vec![None];
+            }
+            _ if code => {}
+            Event::Start(t) if inline_start(t) => open.push(None),
+            Event::End(t) if inline_end(t) => {
+                if open.len() > 1 {
+                    open.pop();
+                }
+            }
+            Event::Html(h) if html_a_open(h) => open.push(None),
+            Event::Html(h) if &**h == "</a>" => {
+                if open.len() > 1 {
+                    open.pop();
+                }
+            }
+            Event::Html(h) if html_block(h) => open = vec![None],
+            Event::Start(_) | Event::End(_) | Event::Rule => open = vec![None],
+            Event::Text(t) => {
+                let s: &str = t;
+                let b = s.as_bytes();
+                let mut i = 0usize;
+                while i + 1 < b.len() {
+                    if !(b[i] == b'=' && b[i + 1] == b'=') {
+                        i += 1;
+                        continue;
+                    }
+                    let d = open.len() - 1;
+                    if let Some((ok, oo)) = open[d] {
+                        if ok == k && oo + 2 == i {
+                            // empty content: this opener fails, rescan from its second '='
+                            open[d] = None;
+                            i = oo + 1;
+                            continue;
+                        }
+                        // '=' is ASCII, so i and i + 2 are char boundaries
+                        let prev_ok = match s[..i].chars().next_back() {
+                            None => k > 0 && atom(evs.get(k - 1), false),
+                            Some(c) => !c.is_whitespace(),
+                        };
+                        open[d] = None;
+                        if prev_ok {
+                            cuts.push((ok, oo, true));
+                            cuts.push((k, i, false));
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    let next_ok = match s[i + 2..].chars().next() {
+                        None => atom(evs.get(k + 1), true),
+                        Some(c) => !c.is_whitespace(),
+                    };
+                    if next_ok {
+                        open[d] = Some((k, i));
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            // code spans, math, breaks, task markers, inline html: content atoms, no seam
+            _ => {}
+        }
+    }
+    if cuts.is_empty() {
+        return evs;
+    }
+    cuts.sort_unstable();
+    let mut out = Vec::with_capacity(evs.len() + cuts.len() * 2);
+    let mut c = 0usize;
+    for (k, ev) in evs.into_iter().enumerate() {
+        if c >= cuts.len() || cuts[c].0 != k {
+            out.push(ev);
+            continue;
+        }
+        let Event::Text(t) = ev else { unreachable!("cuts only index Text events") };
+        let t: &str = &t;
+        let mut last = 0usize;
+        while c < cuts.len() && cuts[c].0 == k {
+            let (_, at, opener) = cuts[c];
+            if at > last {
+                out.push(Event::Text(t[last..at].to_string().into()));
+            }
+            out.push(Event::Html(if opener { "<mark>" } else { "</mark>" }.into()));
+            last = at + 2;
+            c += 1;
+        }
+        if last < t.len() {
+            out.push(Event::Text(t[last..].to_string().into()));
+        }
+    }
+    out
+}
+
 /// goal/linebreak REQ-3..14: `soft_br` = Obsidian's reading view with "Strict line
 /// breaks" OFF (its default): a SOFT break inside a paragraph, list item,
 /// quote or emphasis renders as `<br>`, i.e. its own row. Only `SoftBreak`
@@ -2893,6 +6406,8 @@ fn render_with_br(content: &str, notes: &[String], imgs: &[String], reading: boo
     // deep-tasks QE16: the reading render drops %%comments%% (newlines kept, so line maps hold)
     let stripped = if reading { strip_comments(content) } else { std::borrow::Cow::Borrowed(content) };
     let content: &str = &stripped;
+    let fm = blank_frontmatter(content);
+    let content: &str = &fm;
     // Security (docs/security-review.md H1): .md files are untrusted, so raw
     // HTML events are demoted to text (push_html escapes Text). Wikilinks are
     // linkified at the EVENT level — label and data-note attr escaped — so our
@@ -2909,8 +6424,23 @@ fn render_with_br(content: &str, notes: &[String], imgs: &[String], reading: boo
     // SMART_PUNCTUATION would curl quotes/apostrophes inside link targets,
     // breaking [[name]] -> filename fidelity
     let mut opts = Options::all();
+    // #533: frontmatter is blanked above (blank_frontmatter); pulldown's metadata blocks also opened at a
+    // "---" pair later in the note and swallowed it
+    opts.remove(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    opts.remove(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS);
     opts.remove(Options::ENABLE_WIKILINKS);
     opts.remove(Options::ENABLE_SMART_PUNCTUATION);
+    // #59: GFM "alerts" would eat a bare `> [!note]` line (5 types only, no fold, no
+    // title) into <blockquote class="markdown-alert-note">; callouts are ours (callout.rs).
+    // ENABLE_GFM gates nothing else in pulldown-cmark 0.13.
+    opts.remove(Options::ENABLE_GFM);
+    // #59 callout state: one frame per open blockquote, Some((head, content div open))
+    // for a callout. `hdr`: 0 = no header pending, 1 = header paragraph not yet open,
+    // 2 = in it with the `[!type]` marker still in `buf`, 3 = in the title text.
+    let mut co: Vec<Option<(callout::Head, bool)>> = Vec::new();
+    let mut hdr = 0u8;
+    let mut hdr_line: &str = "";
+    let mut hdr_empty = true;
     // rvtask R2: reading view only — every task checkbox carries the 0-based FILE line of
     // its "[" (duplicates / nested / quoted / numbered map exactly), custom statuses
     // ("[/]" "[-]" ...) are tasks too (Obsidian Q2), and the li gets data-task + is-checked (Q5).
@@ -2939,7 +6469,47 @@ fn render_with_br(content: &str, notes: &[String], imgs: &[String], reading: boo
                 }
                 buf.push_str(&t)
             }
+            // #185: a dollar pair with whitespace just inside it (`$ a$`, `$a $`) is text, not
+            // inline math (Obsidian's rule, observed on stock 1.13.7: "$ a$" renders literally)
+            Event::InlineMath(t) if !in_code && (t.starts_with(char::is_whitespace) || t.ends_with(char::is_whitespace)) => {
+                if buf.is_empty() {
+                    buf_at = range.start;
+                }
+                buf.push('$');
+                buf.push_str(&t);
+                buf.push('$');
+            }
             other => {
+                // #59: a callout's header is its first paragraph. Anything else first
+                // (no paragraph, e.g. a setext heading) leaves the title at its default.
+                if hdr == 1 {
+                    if matches!(other, Event::Start(Tag::Paragraph)) {
+                        hdr = 2;
+                        continue;
+                    }
+                    if let Some(Some((h, _))) = co.last() {
+                        evs.push(Event::Html(format!("{}{}", callout::default_title(&h.ty), callout::close_title(h)).into()));
+                    }
+                    hdr = 0;
+                }
+                // #59: the first event of a callout's body opens its content div
+                if hdr == 0 && !matches!(other, Event::End(TagEnd::BlockQuote(_))) {
+                    if let Some(Some((_, open))) = co.last_mut() {
+                        if !*open {
+                            *open = true;
+                            evs.push(Event::Html(callout::CONTENT_OPEN.into()));
+                        }
+                    }
+                }
+                // #59: the header text starts with the `[!type]f` marker: drop it, the
+                // rest of the line is the title (still linkified + escaped below)
+                if hdr == 2 && !buf.is_empty() {
+                    if let Some(Some((h, _))) = co.last() {
+                        callout::strip_marker(&mut buf, hdr_line, h);
+                    }
+                    hdr = 3;
+                    hdr_empty = buf.trim().is_empty();
+                }
                 // rvtask: a custom-status marker "[c] " opening a list item arrives as
                 // plain text — pulldown only knows ' ' / x / X. Strip it, emit the box.
                 if !buf.is_empty() {
@@ -2966,7 +6536,53 @@ fn render_with_br(content: &str, notes: &[String], imgs: &[String], reading: boo
                     }
                     buf.clear();
                 }
+                // #59: the title is the header's FIRST line. A line break closes it and
+                // the rest of that paragraph opens the body; the paragraph's end closes it
+                // with no body yet (the content div opens on the next block, if any).
+                if hdr == 3 {
+                    let brk = matches!(other, Event::SoftBreak | Event::HardBreak);
+                    if brk || matches!(other, Event::End(TagEnd::Paragraph)) {
+                        if let Some(Some((h, open))) = co.last_mut() {
+                            let t = if hdr_empty { callout::default_title(&h.ty) } else { String::new() };
+                            evs.push(Event::Html(format!("{t}{}", callout::close_title(h)).into()));
+                            if brk {
+                                *open = true;
+                                evs.push(Event::Html(format!("{}<p>", callout::CONTENT_OPEN).into()));
+                            }
+                        }
+                        hdr = 0;
+                        continue;
+                    }
+                    hdr_empty = false;
+                }
                 match other {
+                    // #59: a blockquote opening with `[!type]` is a callout (callout.rs)
+                    Event::Start(Tag::BlockQuote(_)) => {
+                        let line = callout::first_line(content, range.start);
+                        match callout::head(line) {
+                            Some(h) if hdr == 0 => {
+                                evs.push(Event::Html(callout::open(&h).into()));
+                                hdr = 1;
+                                hdr_line = line;
+                                hdr_empty = true;
+                                co.push(Some((h, false)));
+                                continue;
+                            }
+                            _ => co.push(None),
+                        }
+                    }
+                    Event::End(TagEnd::BlockQuote(_)) => {
+                        if let Some(Some((h, open))) = co.pop() {
+                            if hdr != 0 {
+                                // header never closed (an empty quote body): close it now
+                                let t = if hdr_empty { callout::default_title(&h.ty) } else { String::new() };
+                                evs.push(Event::Html(format!("{t}{}", callout::close_title(&h)).into()));
+                                hdr = 0;
+                            }
+                            evs.push(Event::Html(if open { "</div></div>\n" } else { "</div>\n" }.into()));
+                            continue;
+                        }
+                    }
                     Event::TaskListMarker(checked) if reading => {
                         tk.marker(if checked { 'x' } else { ' ' }, range.start, &mut evs);
                         continue;
@@ -3073,6 +6689,8 @@ fn render_with_br(content: &str, notes: &[String], imgs: &[String], reading: boo
     if !buf.is_empty() {
         linkify(&buf, notes, imgs, reading, demoted.iter().all(Option::is_some), &mut evs);
     }
+    // #348: ==highlight== -> <mark> (stock reading view), after linkify so link/tag html is never split
+    let evs = mark_highlights(evs);
     let mut out = String::new();
     html::push_html(&mut out, evs.into_iter());
     // R15.11: pulldown-cmark emits "<input .../>\n" for task markers; that newline is a rendered space (~4px) between the
@@ -3094,9 +6712,14 @@ fn render_with_br(content: &str, notes: &[String], imgs: &[String], reading: boo
 /// renderer the first time either changed. Depth 0 only: a nested paragraph
 /// inside a list item is not a top-level element.
 fn block_lines_of(content: &str) -> Vec<u32> {
+    let fm = blank_frontmatter(content); // #533: as the renderer (no pulldown metadata blocks)
+    let content: &str = &fm;
     let mut opts = Options::all();
+    opts.remove(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    opts.remove(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS);
     opts.remove(Options::ENABLE_WIKILINKS);
     opts.remove(Options::ENABLE_SMART_PUNCTUATION);
+    opts.remove(Options::ENABLE_GFM); // #59: same options as the renderer (callouts are ours)
     // byte offset -> 1-based line, walked once in step with the (monotonic) block starts
     let mut nl: Vec<usize> = vec![0];
     for (i, b) in content.bytes().enumerate() {
@@ -3154,7 +6777,7 @@ fn render(v: State<Vault>, content: String, otel: Option<perf::Ctx>) -> String {
     // ONE lock for both lists: two `v.index.lock()` calls in one expression is
     // a deadlock on a non-reentrant Mutex, not a style question.
     let ix = v.index.lock().unwrap();
-    span_timed!(otel => "render", render_with_br(&content, ix.names(), ix.images(), true, soft_br), serde_json::json!({"bytes": content.len()}))
+    span_timed!(otel => "render", with_page_sec(|| render_with_br(&content, ix.names(), ix.images(), true, soft_br)), serde_json::json!({"bytes": content.len()}))
 }
 
 /// modeswitch opt4: the reading view's two asks in ONE round trip. The cost of
@@ -3168,7 +6791,7 @@ fn render(v: State<Vault>, content: String, otel: Option<perf::Ctx>) -> String {
 fn render_view(v: State<Vault>, content: String, otel: Option<perf::Ctx>) -> (String, Vec<u32>) {
     let soft_br = !cur_vault(&v).is_some_and(|r| app_bool_in(&r, "strictLineBreaks"));
     let ix = v.index.lock().unwrap();
-    span_timed!(otel => "render_view", (render_with_br(&content, ix.names(), ix.images(), true, soft_br), reading_block_lines(&content)), serde_json::json!({"bytes": content.len()}))
+    span_timed!(otel => "render_view", (with_page_sec(|| render_with_br(&content, ix.names(), ix.images(), true, soft_br)), reading_block_lines(&content)), serde_json::json!({"bytes": content.len()}))
 }
 
 /// pure core of render_blocks: every block rendered against the same note list
@@ -3183,7 +6806,7 @@ fn render_blocks_with(blocks: &[String], notes: &[String], imgs: &[String]) -> V
 fn render_blocks(v: State<Vault>, blocks: Vec<String>, otel: Option<perf::Ctx>) -> Vec<String> {
     let n = blocks.len();
     let ix = v.index.lock().unwrap();
-    span_timed!(otel => "render_blocks", render_blocks_with(&blocks, ix.names(), ix.images()), serde_json::json!({"blocks": n}))
+    span_timed!(otel => "render_blocks", with_page_sec(|| render_blocks_with(&blocks, ix.names(), ix.images())), serde_json::json!({"blocks": n}))
 }
 
 /// R12 source mode: lp rows with every marker revealed (src/srcmode.rs)
@@ -3284,23 +6907,69 @@ struct Mention {
     len: u32,
     /// the mention's line, trimmed to 200 chars for the pane
     text: String,
+    /// issue #178: this hit inside `text` in UTF-16 units (what the pane's JS slices by), so each row
+    /// marks ITS occurrence like stock 1.13.7, not the first one on the line; None = not inside `text`
+    mcol: Option<u32>,
+    mlen: u32,
 }
 
 /// R10.5 Backlinks pane "Unlinked mentions": every other note's plain-text
 /// occurrences of this note's basename (case-insensitive), from the index
 #[tauri::command]
 fn unlinked_mentions(v: State<Vault>, name: String) -> Vec<Mention> {
-    span_timed!("unlinked_mentions", {
-        let ix = v.index.lock().unwrap();
-        unlinked_in(&ix, &name)
-    })
+    span_timed!("unlinked_mentions", unlinked_mentions_inner(&v, &name))
 }
 
-/// the pure core of `unlinked_mentions` (goal editordos: testable without Tauri)
+/* as-unlinked (#474): the Backlinks pane asks for unlinked mentions on every note
+   open, and the answer is a scan of every note's bytes. write_note (the autosave)
+   takes the same index lock, so any time the scan spends holding it is time the
+   save waits. UNLINKED_HOLD is up while this path holds the index lock; write_note
+   counts (UNLINKED_WAITS) and times (UNLINKED_WAIT_US) the lock waits that started
+   while it was up, and reports both on its span. */
+static UNLINKED_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNLINKED_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UNLINKED_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// UNLINKED_HOLD up for the guard's life (down on drop, also on panic)
+struct UnlinkedHold;
+impl UnlinkedHold {
+    fn up() -> Self {
+        UNLINKED_HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
+        UnlinkedHold
+    }
+}
+impl Drop for UnlinkedHold {
+    fn drop(&mut self) {
+        UNLINKED_HOLD.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn unlinked_mentions_inner(v: &Vault, name: &str) -> Vec<Mention> {
+    // as-unlinked: under the lock only the O(notes) snapshot (refcount bumps, no
+    // byte copied); the O(vault bytes) scan runs with the lock free, so a save
+    // that arrives mid-scan is written at once instead of queueing behind it
+    let docs = {
+        let ix = v.index.lock().unwrap();
+        let _hold = UnlinkedHold::up();
+        ix.docs_snapshot()
+    };
+    vault_hook("unlinked_mentions:scan");
+    unlinked_docs(docs.iter().map(|(n, c)| (n.as_str(), &**c)), name)
+}
+
+/// the pure core of `unlinked_mentions` over the locked index (goal editordos: testable
+/// without Tauri); the command itself scans an unlocked snapshot, see unlinked_mentions_inner
+#[cfg(test)]
 fn unlinked_in(ix: &Index, name: &str) -> Vec<Mention> {
+    unlinked_docs(ix.docs().map(|(n, c, _)| (n, c)), name)
+}
+
+/// as-unlinked: the scan over any (name, content) stream in index order — the
+/// locked index (unlinked_in) and an unlocked snapshot give the same answer
+fn unlinked_docs<'a>(docs: impl Iterator<Item = (&'a str, &'a str)>, name: &str) -> Vec<Mention> {
     let base = name.rsplit('/').next().unwrap_or(name);
     let mut out = Vec::new();
-    for (n, c, _) in ix.docs() {
+    for (n, c) in docs {
         if n == name {
             continue;
         }
@@ -3311,8 +6980,20 @@ fn unlinked_in(ix: &Index, name: &str) -> Vec<Mention> {
         // one line table per note, not a lines().nth() walk per hit (editordos #12)
         let lines: Vec<&str> = c.lines().collect();
         for (line, col, len) in hits {
-            let text = lines.get(line as usize).copied().unwrap_or("").trim().chars().take(200).collect();
-            out.push(Mention { note: n.to_string(), line, col, len, text });
+            let raw = lines.get(line as usize).copied().unwrap_or("");
+            let text: String = raw.trim().chars().take(200).collect();
+            // issue #178: col/len are BYTES of the untrimmed line; the pane marks `text` (trimmed, UTF-16).
+            // `text` is a prefix of raw[lead..] (<= 200 chars), so only a hit inside it gets a mark and the
+            // UTF-16 count walks at most those bytes (a 25k-hit line stays linear: editordos_unlinked_in_hostile_note)
+            let lead = raw.len() - raw.trim_start().len();
+            let (a, b) = (col as usize, (col + len) as usize);
+            let (mcol, mlen) = match (raw.get(lead.min(a)..a), raw.get(a..b)) {
+                (Some(pre), Some(hit)) if a >= lead && b <= lead + text.len() => {
+                    (Some(pre.encode_utf16().count() as u32), hit.encode_utf16().count() as u32)
+                }
+                _ => (None, 0),
+            };
+            out.push(Mention { note: n.to_string(), line, col, len, text, mcol, mlen });
         }
     }
     out
@@ -3360,9 +7041,8 @@ fn link_mention_in(
 const LS: &str = "localStorage";
 
 fn mint_vault_id() -> Option<String> {
-    use std::io::Read;
     let mut b = [0u8; 8];
-    fs::File::open("/dev/urandom").ok()?.read_exact(&mut b).ok()?;
+    vaultfs::os_random(&mut b).ok()?;
     Some(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
@@ -3430,11 +7110,24 @@ fn get_theme() -> Option<String> {
 }
 
 #[tauri::command]
-fn set_theme(theme: String) {
-    if theme != "dark" && theme != "light" {
+fn set_theme(app: tauri::AppHandle, theme: String) {
+    // #643: "system" = Settings ▸ Base color scheme "Adapt to system" — an EXPLICIT return to
+    // following the OS (get_theme reads it back as None, exactly like a never-chosen absent key)
+    if theme != "dark" && theme != "light" && theme != "system" {
         return; // never let a typo'd mode into the file: it would read back as "no choice"
     }
     cfg_set("theme", serde_json::json!(theme));
+    // every window follows the pick (ui/main.js theme-pref listener): one setting, not one per window
+    use tauri::Emitter;
+    let _ = app.emit("theme-pref", &theme);
+}
+
+/* #643: the OS colour scheme as the backend last read it (oscolor.rs: Linux xdg portal),
+   "dark" | "light" | "" (no answer: the UI's media query decides). Live changes arrive as
+   the os-color-scheme event; this is for a window that asks after the event went out. */
+#[tauri::command]
+fn os_color_scheme() -> &'static str {
+    oscolor::current()
 }
 
 /* THE PALETTE AXIS IS GONE (themeone item 8 / R2). It used to live here as
@@ -3519,7 +7212,7 @@ fn set_snippet_enabled(v: State<Vault>, label: String, on: bool) -> Result<(), S
        is added — community plugins eval, new Function and spawn blob workers,
        as in stock. Never set in the config: a global unsafe-eval is refused.
        af-fix 1a: media-src 'self' blob: is added too (canvas media cards play
-       from a media_read blob); a restricted canvas media card cannot play.
+       from a media_read blob); #196: a restricted page plays them CLICK-TO-PLAY (canvas-cards.js mediaLazy).
    Tauri builds the header per page response; page_csp rewrites it after, from
    the trust flag in ~/.opensidian.json (outside the vault). A page already
    loaded keeps its header, so PAGE_EVAL says which one it got and the loader
@@ -3528,7 +7221,24 @@ static PAGE_EVAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 fn csp_by_trust(header: &str, trusted: bool) -> String {
     if !trusted {
-        return header.to_string();
+        // #139 (operator 2026-11-16): a restricted page plays audio embeds CLICK-TO-PLAY (editor.js audioFill:
+        // preload none, media_read + blob: only after the user presses play), and WebKitGTK plays only from a
+        // blob: URL — so the restricted header gains media-src 'self' blob: and NOTHING else: no 'unsafe-eval',
+        // no blob: in script-src / worker-src, every other directive byte-identical to the config CSP
+        let mut out: Vec<String> = Vec::new();
+        let mut media = false;
+        for d in header.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+            if d.split_whitespace().next() == Some("media-src") {
+                media = true;
+                out.push(if d.split_whitespace().any(|t| t == "blob:") { d.to_string() } else { format!("{d} blob:") });
+            } else {
+                out.push(d.to_string());
+            }
+        }
+        if !media {
+            out.push("media-src 'self' blob:".into());
+        }
+        return out.join("; ");
     }
     let mut out: Vec<String> = Vec::new();
     let (mut worker, mut media) = (false, false);
@@ -3553,12 +7263,342 @@ fn csp_by_trust(header: &str, trusted: bool) -> String {
         out.push("worker-src 'self' blob:".into());
     }
     // af-fix 1a (operator ruling 2026-10-26): the config CSP has no media-src (media = default-src
-    // 'self', no blob:), so only the trusted branch names blob: for media
+    // 'self', no blob:); both branches add media-src 'self' blob: (#139: the restricted one ONLY that)
     if !media {
         out.push("media-src 'self' blob:".into());
     }
     out.join("; ")
 }
+
+/// #144 toggle 1 layer 1, per render call: the renderer mints a remote element only
+/// when THIS page's CSP carries https: (security::PAGE_REMOTE, set in page_csp from the
+/// effective value). Renderer and CSP therefore always agree, and a render costs no
+/// config read; a change of the setting reloads the page (ui/security.js), which
+/// re-runs page_csp.
+fn remote_media_now() -> bool {
+    security::PAGE_REMOTE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// #144 toggle 4, per render call: vault media elements are minted only while THIS page's
+/// CSP still carries opensidian-img: / blob: (security::PAGE_MEDIA, set in page_csp)
+fn vault_media_now() -> bool {
+    security::PAGE_MEDIA.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// a render under THIS page's toggle 1 + toggle 4 state (the render commands' one wrapper)
+fn with_page_sec<T>(f: impl FnOnce() -> T) -> T {
+    security::with_remote(remote_media_now(), || security::with_media(vault_media_now(), f))
+}
+
+/// #144 toggle 5 (docs §1 "5 — WebGL"): set the page webview's WebKitSettings enable-webgl.
+/// Called at window creation and from security_set when the effective value moves; with it
+/// off getContext("webgl" | "webgl2" | "experimental-webgl") is null for app and plugins.
+#[cfg(target_os = "linux")]
+fn sec_webgl<R: tauri::Runtime>(w: &tauri::WebviewWindow<R>, on: bool) {
+    // recorded first: the report security_set returns right after says what was asked for
+    security::PAGE_WEBGL.store(on, std::sync::atomic::Ordering::SeqCst);
+    let r = w.with_webview(move |pw| {
+        use webkit2gtk::{SettingsExt, WebViewExt};
+        if let Some(st) = WebViewExt::settings(&pw.inner()) {
+            st.set_enable_webgl(on);
+            eprintln!("[sec] webgl={} (WebKitSettings enable-webgl)", if on { "on" } else { "off" });
+        }
+    });
+    if let Err(e) = r {
+        eprintln!("[sec] webgl={on} not applied: {e}");
+    }
+}
+/// macOS: WKPreferences' WebGL switch (WebKit SPI `_setWebGLEnabled:`) on the live page webview
+#[cfg(target_os = "macos")]
+fn sec_webgl<R: tauri::Runtime>(w: &tauri::WebviewWindow<R>, on: bool) {
+    security::PAGE_WEBGL.store(on, std::sync::atomic::Ordering::SeqCst);
+    let r = w.with_webview(move |pw| match macos::webview_pref(pw.inner(), "_setWebGLEnabled:", "_webGLEnabled", on) {
+        Ok(_) => eprintln!("[sec] webgl={} (WKPreferences _webGLEnabled)", if on { "on" } else { "off" }),
+        Err(e) => eprintln!("[sec] webgl={on} not applied: {e}"),
+    });
+    if let Err(e) = r {
+        eprintln!("[sec] webgl={on} not applied: {e}");
+    }
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn sec_webgl<R: tauri::Runtime>(_w: &tauri::WebviewWindow<R>, on: bool) {
+    eprintln!("[sec] webgl={on}: no WebKitSettings on this platform, not enforced");
+}
+
+/// #144 toggle 6 (docs §1 "6 — HTML canvas"), the LIVE half: canvas turned off after the window
+/// was built adds OUR UserScript (all frames, document start) to the page webview's content
+/// manager; back on removes exactly that script (never remove_all_scripts: Tauri's own IPC init
+/// scripts live there too). Either applies at the next page load (security.js reloads while
+/// pageCanvas disagrees). The script object stays on the GTK main thread (with_webview).
+#[cfg(target_os = "linux")]
+fn sec_canvas<R: tauri::Runtime>(w: &tauri::WebviewWindow<R>, add: bool) {
+    // recorded first (like PAGE_WEBGL): a load that starts right after security_set already counts it
+    security::CANVAS_LIVE.store(add, std::sync::atomic::Ordering::SeqCst);
+    let r = w.with_webview(move |pw| {
+        use webkit2gtk::{UserContentManagerExt, WebViewExt};
+        thread_local! {
+            static OURS: std::cell::RefCell<Option<webkit2gtk::UserScript>> = const { std::cell::RefCell::new(None) };
+        }
+        let Some(ucm) = WebViewExt::user_content_manager(&pw.inner()) else {
+            eprintln!("[sec] canvas: the page webview has no content manager, not applied");
+            return;
+        };
+        OURS.with(|o| {
+            let mut o = o.borrow_mut();
+            if let Some(old) = o.take() {
+                ucm.remove_script(&old);
+            }
+            if add {
+                let us = webkit2gtk::UserScript::new(
+                    &security::canvas_script(),
+                    webkit2gtk::UserContentInjectedFrames::AllFrames,
+                    webkit2gtk::UserScriptInjectionTime::Start,
+                    &[],
+                    &[],
+                );
+                ucm.add_script(&us);
+                *o = Some(us);
+            }
+        });
+        eprintln!("[sec] canvas={} (live user script {}, next page load)", if add { "off" } else { "on" }, if add { "added" } else { "removed" });
+    });
+    if let Err(e) = r {
+        eprintln!("[sec] canvas live change not applied: {e}");
+    }
+}
+/// macOS: OUR WKUserScript (all frames, document start) added to / removed from the page's
+/// WKUserContentController (macos::user_script keeps tauri's own scripts); next page load
+#[cfg(target_os = "macos")]
+fn sec_canvas<R: tauri::Runtime>(w: &tauri::WebviewWindow<R>, add: bool) {
+    security::CANVAS_LIVE.store(add, std::sync::atomic::Ordering::SeqCst);
+    let src = add.then(security::canvas_script);
+    let r = w.with_webview(move |pw| match macos::user_script(pw.controller(), src.as_deref()) {
+        Ok(()) => eprintln!("[sec] canvas={} (live user script {}, next page load)", if add { "off" } else { "on" }, if add { "added" } else { "removed" }),
+        Err(e) => eprintln!("[sec] canvas live change not applied: {e}"),
+    });
+    if let Err(e) = r {
+        eprintln!("[sec] canvas live change not applied: {e}");
+    }
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn sec_canvas<R: tauri::Runtime>(_w: &tauri::WebviewWindow<R>, add: bool) {
+    eprintln!("[sec] canvas off={add}: no user content manager on this platform, applies at the next start");
+}
+
+/// #144 toggle 9 (docs §1 "8 + 9"): what the page webview enforces natively. Off: WebKitSettings
+/// javascript-can-access-clipboard = false (execCommand copy/cut/paste refuse); on: the value the
+/// webview had before we first touched it (wry's choice, today's behaviour). The key / middle-click
+/// gate (sec_clip_gate) reads security::PAGE_APPCLIP at each event, so it follows at once.
+#[cfg(target_os = "linux")]
+fn sec_clip<R: tauri::Runtime>(w: &tauri::WebviewWindow<R>, on: bool) {
+    security::PAGE_APPCLIP.store(on, std::sync::atomic::Ordering::SeqCst);
+    let r = w.with_webview(move |pw| {
+        use webkit2gtk::{SettingsExt, WebViewExt};
+        static ORIG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if let Some(st) = WebViewExt::settings(&pw.inner()) {
+            let orig = *ORIG.get_or_init(|| st.is_javascript_can_access_clipboard());
+            st.set_javascript_can_access_clipboard(on && orig);
+            eprintln!("[sec] appClipboard={} (javascript-can-access-clipboard={}, clipboard keys {})", if on { "on" } else { "off" }, on && orig, if on { "pass" } else { "swallowed" });
+        }
+    });
+    if let Err(e) = r {
+        eprintln!("[sec] appClipboard={on} not applied: {e}");
+    }
+}
+/// macOS: WKPreferences' JS clipboard access (SPI `_setJavaScriptCanAccessClipboard:`): off = false,
+/// on = the value the webview had before we first touched it; the key gate (sec_clip_gate) reads
+/// PAGE_APPCLIP at each key press
+#[cfg(target_os = "macos")]
+fn sec_clip<R: tauri::Runtime>(w: &tauri::WebviewWindow<R>, on: bool) {
+    security::PAGE_APPCLIP.store(on, std::sync::atomic::Ordering::SeqCst);
+    let r = w.with_webview(move |pw| {
+        static ORIG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let set = |v: bool| macos::webview_pref(pw.inner(), "_setJavaScriptCanAccessClipboard:", "_javaScriptCanAccessClipboard", v);
+        let orig = match ORIG.get() {
+            Some(o) => *o,
+            None => match set(false) {
+                Ok(b) => *ORIG.get_or_init(|| b.unwrap_or(false)),
+                Err(e) => return eprintln!("[sec] appClipboard={on} not applied: {e}"),
+            },
+        };
+        match set(on && orig) {
+            Ok(_) => eprintln!("[sec] appClipboard={} (javascript-can-access-clipboard={}, clipboard keys {})", if on { "on" } else { "off" }, on && orig, if on { "pass" } else { "swallowed" }),
+            Err(e) => eprintln!("[sec] appClipboard={on} not applied: {e}"),
+        }
+    });
+    if let Err(e) = r {
+        eprintln!("[sec] appClipboard={on} not applied: {e}");
+    }
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn sec_clip<R: tauri::Runtime>(_w: &tauri::WebviewWindow<R>, on: bool) {
+    security::PAGE_APPCLIP.store(on, std::sync::atomic::Ordering::SeqCst);
+    eprintln!("[sec] appClipboard={on}: no native key gate on this platform, commands still refuse");
+}
+
+/// #144 toggle 9: GTK handlers on the page webview, connected once. GTK runs these BEFORE
+/// WebKit's own key-press / button-press class handlers (both signals are RUN_LAST), and no
+/// page script can reach them. While PAGE_APPCLIP is off a clipboard binding (security::clip_key)
+/// and a middle-click (PRIMARY paste) are swallowed and the page is told why ("security-clip",
+/// shown as a notice naming the toggle). On: every event passes untouched.
+#[cfg(target_os = "linux")]
+fn sec_clip_gate(w: &tauri::WebviewWindow) {
+    let win = w.clone();
+    let r = w.with_webview(move |pw| {
+        use gtk::glib::translate::IntoGlib;
+        use gtk::prelude::*;
+        let wv: gtk::Widget = pw.inner().upcast();
+        let off = || !security::PAGE_APPCLIP.load(std::sync::atomic::Ordering::SeqCst);
+        let say = move |w: &tauri::WebviewWindow, what: &str| {
+            use tauri::Emitter;
+            eprintln!("[sec] refused {what}: {}", security::clip_key_text());
+            let _ = w.emit("security-clip", security::clip_key_text());
+        };
+        {
+            let win = win.clone();
+            wv.connect_key_press_event(move |_, e| {
+                let m = e.state();
+                let k = e.keyval().into_glib();
+                if off() && security::clip_key(k, m.contains(gdk::ModifierType::CONTROL_MASK), m.contains(gdk::ModifierType::SHIFT_MASK)) {
+                    say(&win, &format!("clipboard key {k:#x}"));
+                    return gtk::glib::Propagation::Stop;
+                }
+                gtk::glib::Propagation::Proceed
+            });
+        }
+        wv.connect_button_press_event(move |_, e| {
+            if off() && e.button() == 2 {
+                say(&win, "middle-click paste");
+                return gtk::glib::Propagation::Stop;
+            }
+            gtk::glib::Propagation::Proceed
+        });
+    });
+    if let Err(e) = r {
+        eprintln!("[sec] could not wire the clipboard key gate: {e}");
+    }
+}
+/// macOS: an NSEvent key-down monitor (macos::clip_key_monitor) — AppKit runs it before the Edit
+/// menu's key equivalents and before WebKit, and no page script can reach it. While PAGE_APPCLIP
+/// is off, Cmd+C/X/V for this window are swallowed and the page told why ("security-clip").
+#[cfg(target_os = "macos")]
+fn sec_clip_gate(w: &tauri::WebviewWindow) {
+    let nsw = match w.ns_window() {
+        Ok(p) => p as usize,
+        Err(e) => return eprintln!("[sec] could not wire the clipboard key gate: {e}"),
+    };
+    let win = w.clone();
+    let r = w.run_on_main_thread(move || {
+        macos::clip_key_monitor(
+            nsw,
+            || !security::PAGE_APPCLIP.load(std::sync::atomic::Ordering::SeqCst),
+            move |what| {
+                use tauri::Emitter;
+                eprintln!("[sec] refused {what}: {}", security::clip_key_text());
+                let _ = win.emit("security-clip", security::clip_key_text());
+            },
+        )
+    });
+    if let Err(e) = r {
+        eprintln!("[sec] could not wire the clipboard key gate: {e}");
+    }
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn sec_clip_gate(_w: &tauri::WebviewWindow) {}
+
+/// R33 (T2 099 wmframe, #448): tauri-runtime-wry 2.13 hooks every Linux page webview with an
+/// "undecorated resizing" inset (undecorated_resizing.rs, gtk mod): a 5 px border where its
+/// motion-notify handler sets a resize cursor and its button-press handler calls
+/// gdk begin_resize_drag and returns Propagation::Stop. 2.11.4 returned Proceed, so the page still
+/// got the press; since 2.13 a press on the window edge never reaches WebKit, the R33 grips in
+/// ui/main.js (wfBegin -> win_rect + win_gesture) never start, and on a WM-less display GDK's
+/// emulated move-resize sizes the window instead (wmframe: "resize e ... win_gesture count stuck").
+/// The frame is this app's job (R33, both paths: our geometry, or the WM handover in wfBegin), so
+/// that inset is switched off: on each of the two signals the NEWEST handler present right after
+/// build is blocked. Handler ids grow with every connect, and attach_resize_handler is the last
+/// connect inside tauri's build (after wry's synthetic back/forward press handler, which stays).
+/// Runs as the first with_webview after build, i.e. before sec_clip_gate adds its press handler.
+#[cfg(target_os = "linux")]
+fn wframe_own_inset(w: &tauri::WebviewWindow) {
+    let r = w.with_webview(move |pw| {
+        use gtk::glib::gobject_ffi as gf;
+        use gtk::glib::object::ObjectType;
+        use gtk::glib::translate::IntoGlib;
+        use gtk::prelude::*;
+        let wv: gtk::Widget = pw.inner().upcast();
+        let inst = wv.as_ptr() as *mut gf::GObject;
+        let ty = gtk::Widget::static_type().into_glib();
+        for sig in [&b"button-press-event\0"[..], &b"motion-notify-event\0"[..]] {
+            let name = String::from_utf8_lossy(&sig[..sig.len() - 1]).into_owned();
+            // SAFETY: GTK main thread (with_webview); `inst` is the live page webview, `sig` is
+            // NUL-terminated; only handlers found on this instance are blocked/unblocked.
+            let ids = unsafe {
+                let id = gf::g_signal_lookup(sig.as_ptr() as *const std::os::raw::c_char, ty);
+                let mut ids: Vec<std::os::raw::c_ulong> = Vec::new();
+                while id != 0 && ids.len() < 16 {
+                    let h = gf::g_signal_handler_find(
+                        inst,
+                        gf::G_SIGNAL_MATCH_ID | gf::G_SIGNAL_MATCH_UNBLOCKED,
+                        id,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                    if h == 0 {
+                        break;
+                    }
+                    gf::g_signal_handler_block(inst, h);
+                    ids.push(h);
+                }
+                // keep only the newest blocked (tauri's inset); everything older runs as before
+                let newest = ids.iter().copied().max();
+                for &h in &ids {
+                    if Some(h) != newest {
+                        gf::g_signal_handler_unblock(inst, h);
+                    }
+                }
+                ids
+            };
+            eprintln!("[wframe] {name}: {} handler(s) at build, newest {:?} blocked (tauri resize inset)", ids.len(), ids.iter().max());
+        }
+    });
+    if let Err(e) = r {
+        eprintln!("[wframe] could not switch off the tauri resize inset: {e}");
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn wframe_own_inset(_w: &tauri::WebviewWindow) {}
+
+/// #444 "resize mouse appears even when maximized": ui/main.js hides its eight resize grips while
+/// the window is maximized or fullscreen (wrzPaint, from win_rect's GDK state). The page must hear
+/// EVERY state change, whoever made it (our button, a double-click on the strip, a keyboard chord,
+/// the WM's own keys or menu): GDK's window-state-event is that one place. A maximize that keeps
+/// the size (a window already as big as the screen) fires no DOM resize, so this is not optional.
+/// No payload: the page re-asks win_rect (the state it paints from stays one source).
+#[cfg(target_os = "linux")]
+fn win_state_events(w: &tauri::WebviewWindow) {
+    let w2 = w.clone();
+    let r = w.run_on_main_thread(move || {
+        use gtk::prelude::WidgetExt;
+        let Ok(gw) = w2.gtk_window() else {
+            eprintln!("[win_state] no GTK window: state changes reach the page only through resize/focus");
+            return;
+        };
+        let w3 = w2.clone();
+        gw.connect_window_state_event(move |_, e| {
+            use tauri::Emitter;
+            eprintln!("[win_state] changed={:?} now={:?}", e.changed_mask(), e.new_window_state());
+            let _ = w3.emit("win-state", ());
+            gtk::glib::Propagation::Proceed
+        });
+    });
+    if let Err(e) = r {
+        eprintln!("[win_state] could not wire window-state-event: {e}");
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn win_state_events(_w: &tauri::WebviewWindow) {}
 
 /// the response hook of the page window: an HTML page (the only responses
 /// Tauri gives a CSP header) gets the header of the vault's trust state
@@ -3568,16 +7608,37 @@ fn page_csp(h: &tauri::AppHandle, res: &mut tauri::http::Response<std::borrow::C
         return;
     };
     let trusted = cur_vault(&h.state::<Vault>()).is_some_and(|r| plugins::is_trusted(&cfg_value(), &r));
-    let csp = csp_by_trust(&base, trusted);
+    // #144 toggle 1 layer 2: https: in img-src / media-src only while the EFFECTIVE value is on
+    // (offline and lockdown force it off in security::effective_with)
+    let eff = security::effective(&cfg_value());
+    let remote = eff.sec.remote_media;
+    // #144 toggle 4 layer 2: off drops opensidian-img: (img-src) and blob: (media-src)
+    let media = eff.sec.vault_media;
+    // #144 toggle 6 CSP layer: off drops blob: from worker-src
+    // #144 toggle 12: lockdown (trusted is already false there: plugins::is_trusted_key) also
+    // drops 'wasm-unsafe-eval' from the restricted header
+    let csp = security::csp_lockdown(
+        &security::csp_canvas(&security::csp_media(&security::csp_remote(&csp_by_trust(&base, trusted), remote), media), eff.sec.canvas),
+        eff.lockdown,
+    );
     match tauri::http::HeaderValue::from_str(&csp) {
         Ok(v) => {
             res.headers_mut().insert("Content-Security-Policy", v);
             PAGE_EVAL.store(trusted, std::sync::atomic::Ordering::SeqCst);
+            security::PAGE_REMOTE.store(remote, std::sync::atomic::Ordering::SeqCst);
+            security::PAGE_MEDIA.store(media, std::sync::atomic::Ordering::SeqCst);
         }
         // keep Tauri's (restricted) header: never widen on a failure
-        Err(_) => PAGE_EVAL.store(false, std::sync::atomic::Ordering::SeqCst),
+        Err(_) => {
+            PAGE_EVAL.store(false, std::sync::atomic::Ordering::SeqCst);
+            security::PAGE_REMOTE.store(false, std::sync::atomic::Ordering::SeqCst);
+            security::PAGE_MEDIA.store(media, std::sync::atomic::Ordering::SeqCst);
+        }
     }
     eprintln!("[csp] page trusted={trusted} Content-Security-Policy: {}", res.headers()["Content-Security-Policy"].to_str().unwrap_or("?"));
+    eprintln!("[sec] page remoteMedia={remote}");
+    eprintln!("[sec] page vaultMedia={media}");
+    eprintln!("[sec] page lockdown={}", eff.lockdown);
 }
 
 /* ---- cp-unrestricted: synchronous fs for plugins (fs.existsSync, readFileSync, ...).
@@ -3618,6 +7679,40 @@ fn vfs_sync_answer(root: Option<&Path>, trusted: bool, post: bool, body: &[u8]) 
     }
 }
 
+/* #296: the sync frame. A page's CSP is fixed when it loads, so the page that was open when the
+   vault became trusted (the community-plugins switch) still has the restricted connect-src, and
+   a plugin enabled there (obsidian-git: fs.statSync at load) had its first *Sync call refused by
+   the CSP: the plugin failed with EIO "A network error occurred", then loader.js reloaded the page
+   into the trusted CSP and the plugin ran a SECOND time (its programs asked again; stock loads it
+   once, without an error). loader.js now loads this empty document in a hidden frame while the
+   vault is trusted and the page is not, and node-desktop.js takes the synchronous XHR from that
+   frame: the frame's own header decides the connection. Its CSP is the narrowest there is: nothing
+   at all may load or run in it, plus connect-src 'self' only while the vault is trusted (the same
+   condition as vfs_sync itself, which still refuses a restricted vault on its own). Served here,
+   not by page_csp: it is no page, so it must not move PAGE_EVAL / PAGE_REMOTE / PAGE_MEDIA. */
+const VFS_FRAME_PATH: &str = "/__os_vfs_frame";
+
+fn vfs_frame_csp(trusted: bool) -> &'static str {
+    if trusted {
+        "default-src 'none'; connect-src 'self'"
+    } else {
+        "default-src 'none'"
+    }
+}
+
+fn vfs_frame(h: &tauri::AppHandle) -> PageResponse {
+    use tauri::Manager;
+    let trusted = cur_vault(&h.state::<Vault>()).is_some_and(|r| plugins::is_trusted(&cfg_value(), &r));
+    tauri::http::Response::builder()
+        .status(200)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Content-Security-Policy", vfs_frame_csp(trusted))
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(std::borrow::Cow::Borrowed(&b"<!doctype html><meta charset=\"utf-8\"><title></title>"[..]))
+        .expect("vfs frame response")
+}
+
 fn vfs_sync(h: &tauri::AppHandle, req: &tauri::http::Request<Vec<u8>>) -> PageResponse {
     use tauri::Manager;
     let root = cur_vault(&h.state::<Vault>());
@@ -3635,24 +7730,136 @@ fn vfs_sync(h: &tauri::AppHandle, req: &tauri::http::Request<Vec<u8>>) -> PageRe
         .expect("vfs sync response")
 }
 
+/// #144 toggle 11: the answer for an engine's bytes while its switch is off
+fn engine_off_response(why: &str) -> PageResponse {
+    tauri::http::Response::builder()
+        .status(403)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(std::borrow::Cow::Owned(format!("403: {why}\n").into_bytes()))
+        .expect("engine off response")
+}
+
 /// the app window, from the config entry, with page_csp on its responses
 fn page_window(app: &tauri::AppHandle, wc: &tauri::utils::config::WindowConfig) -> tauri::Result<()> {
     let h = app.clone();
     let b = tauri::WebviewWindowBuilder::from_config(app, wc)?;
+    // #220: translations are ready before the first script runs (ui/i18n.js)
+    let b = b.initialization_script(&i18n_init_js());
+    // #281: the boot theme is on <html> before the first paint (style.css keys the pre-JS palette on it)
+    let b = b.initialization_script(&theme_init_js(get_theme().as_deref()));
+    // t2fix-b links: is the screen composited, on <html data-oscomp> before ui/boot.js (Round needs a compositor)
+    let cj = comp_init_js(screen_composited());
+    let b = if cj.is_empty() { b } else { b.initialization_script(&cj) };
     // census-gate: the title census exists only when opted in (census.rs); off = no script, no flag
     let b = if census::on() { b.initialization_script(census::INIT_JS) } else { b };
     #[cfg(feature = "devui")]
     let b = if devui::root().is_some() { b.initialization_script(devui::INIT_JS) } else { b };
-    b.on_web_resource_request(move |req, res| {
+    // #51: Tauri's own handler claims EVERY drag offering text/uri-list — a browser link drag
+    // too — so the link never reached the editor (attach_drop: Refused::Remote). xdnd owns the
+    // transport instead: a drop naming a local file still goes drop-files -> attach_drop, the rest
+    // is WebKit's (the DOM drop -> Ed.htmlDrop converts its text/html, like stock)
+    let b = b.disable_drag_drop_handler();
+    // 06-W6-3: no download, ever. Without a handler WebView2 saves any `<a download>` / blob into
+    // %USERPROFILE%\Downloads with no consent and no vault rule (and there is no OS sandbox
+    // backstop on Windows); false on Requested cancels it.
+    #[cfg(windows)]
+    let b = b.on_download(|_, _| false);
+    // macOS port: the native traffic lights over the app's top-left corner (title bar overlaid on
+    // the webview, no title text); the app's own min/max/close and resize strips are hidden by
+    // ui/style.css html.os-mac. AppKit also gives the window its native resize edges back.
+    #[cfg(target_os = "macos")]
+    let b = b.decorations(true).title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+    // #439 window corners: on Linux the frameless window is TRANSPARENT (RGBA visual + transparent
+    // webview background), the precondition for Settings > Appearance > Window corners = Round. A
+    // visual cannot change after creation, so it is always on and the setting itself is pure CSS
+    // (ui/main.js wcApply, style.css html.os-wround). Square (Edgy / maximized / no compositor) is
+    // the old picture: html has no background, so body's --bg-base propagates to the canvas and
+    // fills every pixel. macOS / Windows round natively and are not touched.
+    #[cfg(target_os = "linux")]
+    let b = b.transparent(true);
+    // #144 toggle 6: canvas off at creation = the stubs as an ALL-FRAMES initialization script,
+    // guaranteed before the first document (it lives as long as the window: back on = restart)
+    let b = if security::effective(&cfg_value()).sec.canvas {
+        b
+    } else {
+        security::CANVAS_FIXED.store(true, std::sync::atomic::Ordering::SeqCst);
+        eprintln!("[sec] canvas=off (all-frames user script at window creation)");
+        b.initialization_script_for_all_frames(security::canvas_script())
+    };
+    let w = b.on_web_resource_request(move |req, res| {
         if req.uri().path() == VFS_SYNC_PATH {
             *res = vfs_sync(&h, &req);
+        } else if req.uri().path() == VFS_FRAME_PATH {
+            *res = vfs_frame(&h);
+        // (the config is read only for an engine path, not for every asset)
+        } else if let Some(why) = security::engine_of(req.uri().path())
+            .and_then(|_| security::engine_refusal(&security::effective(&cfg_value()), req.uri().path()))
+        {
+            // #144 toggle 11: the engine's parser bytes never reach the page (403, whoever asks)
+            eprintln!("[sec] refused {}: {why} (403)", req.uri().path());
+            *res = engine_off_response(&why);
         } else {
+            // #144 toggle 11: an engine's bytes are never cached, so a reload after its switch
+            // went off cannot be fed the parser from WebKit's memory cache
+            if security::engine_of(req.uri().path()).is_some() {
+                res.headers_mut().insert("Cache-Control", tauri::http::HeaderValue::from_static("no-store"));
+            }
             #[cfg(feature = "devui")]
             devui::serve(req.uri().path(), res);
             page_csp(&h, res)
         }
     })
+    // #116: a (re)load voids the old page's recorder token and any arm
+    // (#136: and ends a recording the old page started: its recorder webview is closed)
+    .on_page_load(|w, p| {
+        // #281: a page load (started / finished) is a boot step for the fail-open reveal timer
+        BOOT_GATE.progress();
+        if p.event() == tauri::webview::PageLoadEvent::Started {
+            // goal ftree-fast: the hidden vault-boot window is mapped when its page STARTS loading,
+            // like stock (~270 ms after launch); ui/boot.js covers the page in one colour until the
+            // workspace is in, so the user still sees it arrive in one step (#281). Only the first
+            // load of an armed boot (the gate is taken once); boot.js / enterVault's boot_reveal are
+            // then no-ops.
+            if BOOT_GATE.armed() {
+                use tauri::Manager;
+                let app = w.app_handle().clone();
+                reveal::ready(&BOOT_GATE, |why| boot_show(&app, why));
+            }
+            audiorec::page_started(w.label());
+            use tauri::Manager;
+            rec_close(w.app_handle(), w.label());
+            // #144 toggles 8 + 9: a MAIN-FRAME load = a fresh realm, no community code in it
+            // yet. Not page_csp: that also runs for an iframe's HTML, which a plugin could load
+            // to wash the taint; load-changed is the webview's main frame only.
+            security::REALM_PLUGIN.store(false, std::sync::atomic::Ordering::SeqCst);
+            eprintln!("[sec] realm clean (page load started)");
+            // #144 toggle 6: this document gets the canvas stubs iff they are in the content manager now
+            let cv = !security::canvas_installed();
+            security::PAGE_CANVAS.store(cv, std::sync::atomic::Ordering::SeqCst);
+            eprintln!("[sec] page canvas={}", if cv { "on" } else { "off" });
+        }
+    })
     .build()?;
+    // R33 (T2 099 wmframe): the frame's resize grips are ours, not tauri's 5 px inset. FIRST
+    // with_webview after build: it must run before sec_clip_gate connects its own press handler.
+    wframe_own_inset(&w);
+    // #444: every WM state change (maximize / fullscreen / restore) reaches the page (resize grips)
+    win_state_events(&w);
+    // #116: the microphone gate (audio-only, armed by the core recorder; audiorec.rs)
+    audiorec::install(&w);
+    // 09-F1: audiorec has no WebView2 hook; this gate answers every permission request
+    #[cfg(windows)]
+    wv2perm::install_then(&w, || {});
+    xdnd::attach(&w);
+    // #144 toggle 5: WebGL as the effective value says, before the page's first script runs
+    // (the setting is read by getContext, not at load, so a later security_set applies live too)
+    sec_webgl(&w, security::effective(&cfg_value()).sec.webgl);
+    // #144 toggle 9: the native clipboard gate (always wired; it passes everything while on)
+    // and javascript-can-access-clipboard as the effective value says
+    sec_clip_gate(&w);
+    sec_clip(&w, security::effective(&cfg_value()).sec.app_clipboard);
     Ok(())
 }
 
@@ -3661,35 +7868,211 @@ fn plugins_state_of(root: &Path) -> serde_json::Value {
         // which CSP the loaded page got (page_csp): eval allowed or not
         "pageEval": PAGE_EVAL.load(std::sync::atomic::Ordering::SeqCst),
         "trusted": plugins::is_trusted(&cfg_value(), root),
+        // #144 toggle 12: why a trusted vault reads restricted right now
+        "lockdown": security::trust_blocked(),
         "enabled": plugins::enabled_ids(root),
         "installed": plugins::installed(root),
+        // #251: per installed plugin "ok" | "new" | "changed" | "damaged" | "unreadable" (plugin_pins::Status)
+        "pins": pins_state_of(root),
     })
+}
+
+/// #251: {status: {id: word}, changed: {id: [file]}, error: null | text} — re-measured from disk
+fn pins_state_of(root: &Path) -> serde_json::Value {
+    let cfg = cfg_value();
+    let vid = plugins::trust_key(root).id;
+    let mut status = serde_json::Map::new();
+    let mut changed = serde_json::Map::new();
+    for p in plugins::installed(root) {
+        let Some(id) = p["id"].as_str() else { continue };
+        let s = plugin_pins::status(&cfg, vid.as_deref(), root, id);
+        if let plugin_pins::Status::Changed(d) = &s {
+            changed.insert(id.into(), serde_json::json!(d));
+        }
+        status.insert(id.into(), serde_json::json!(s.word()));
+    }
+    let error = match (plugin_pins::table(&cfg, vid.as_deref()), &vid) {
+        (Err(e), _) => serde_json::json!(e),
+        (Ok(_), None) => serde_json::json!(plugin_pins::NO_IDENTITY),
+        _ => serde_json::Value::Null,
+    };
+    serde_json::json!({ "status": status, "changed": changed, "error": error })
+}
+
+/// #251: of `ids`, those installed in this vault whose files do not match a pin now (new / changed /
+/// damaged store), measured from disk (at most plugin_pins::MAX_ACK, each once). What a native
+/// question lists and, on its Allow / Trust, exactly what is pinned.
+fn pin_ack_items(cfg: &serde_json::Value, vid: &str, root: &Path, ids: Vec<String>) -> Vec<plugin_pins::AckItem> {
+    let installed: Vec<String> = plugins::installed(root).iter().filter_map(|p| p["id"].as_str().map(String::from)).collect();
+    let mut items: Vec<plugin_pins::AckItem> = Vec::new();
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    for id in ids {
+        if items.len() >= plugin_pins::MAX_ACK || !installed.contains(&id) || items.iter().any(|i| i.id == id) {
+            continue;
+        }
+        let Ok(f) = plugin_pins::read_files(root, &id) else { continue };
+        let was = plugin_pins::status_of(cfg, Some(vid), &id, &f);
+        if was == plugin_pins::Status::Ok {
+            continue;
+        }
+        let old_version = plugin_pins::pin(cfg, Some(vid), &id).ok().flatten().map(|p| p.version);
+        items.push(plugin_pins::AckItem { pin: plugin_pins::pin_of(&f, "ack", at), id, was, old_version });
+    }
+    items
+}
+
+/* #251 (F-40): the page-reachable way to pin a plugin found on disk in a vault that is already
+   trusted (the other: plugins_set's trust question, which lists the same measurement). The page names ids;
+   Rust keeps those that are installed in this vault and not matching a pin now (new / changed /
+   damaged store), measures their files, and asks ONE native question listing all of them (on the
+   first start after the upgrade that is every enabled plugin of a trusted vault, in one dialog).
+   Allow = exactly the measured pins are written (cfgstore Op::PluginPinSet); a file that changes
+   after the measurement does not match and stays refused. Cancel / any failure = nothing written.
+   Restricted mode and lockdown: refused before anything is asked (no plugin runs there anyway). */
+#[tauri::command]
+async fn plugins_pin_ack(win: tauri::Window, v: State<'_, Vault>, ids: Vec<String>) -> Result<serde_json::Value, String> {
+    let root = cur_vault(&v).ok_or("no vault open")?;
+    if !plugins::is_trusted(&cfg_value(), &root) {
+        return Err("restricted mode is on: no plugin code runs in this vault, nothing to allow".into());
+    }
+    let slot = consent::admit()?;
+    let tk = plugins::trust_key(&root);
+    let vid = tk.id.clone().ok_or(plugins::NO_IDENTITY)?;
+    let cfg = cfg_value();
+    let damaged = plugin_pins::table(&cfg, Some(&vid)).is_err();
+    let items = pin_ack_items(&cfg, &vid, &root, ids);
+    if items.is_empty() {
+        return Ok(plugins_state_of(&root));
+    }
+    let text = plugin_pins::ack_text(&tk.path, &items, damaged);
+    if !consent::ask(slot, win, consent::Kind::PluginAck, consent::plugin_ack_question(text)).await? {
+        eprintln!("[plugin-pins] {} plugin(s) not allowed (cancelled), nothing written", items.len());
+        return Ok(plugins_state_of(&root));
+    }
+    let ops: Vec<cfgstore::Op> =
+        items.iter().map(|i| cfgstore::Op::PluginPinSet { vault: vid.clone(), plugin: i.id.clone(), pin: i.pin.clone() }).collect();
+    cfg_update(&ops);
+    for i in &items {
+        eprintln!("[plugin-pins] allowed {} {} (main.js {})", i.id, i.pin.version, &i.pin.main[..16]);
+    }
+    Ok(plugins_state_of(&root))
 }
 
 /// {trusted, enabled:[id], installed:[{id, manifest, hasMain, hasStyles}]}
 #[tauri::command]
 fn plugins_state(v: State<Vault>, otel: Option<perf::Ctx>) -> Result<serde_json::Value, String> {
     let root = cur_vault(&v).ok_or("no vault open")?;
+    // #127 migration: a trust entry from before the identity binding is bound to the directory
+    // this boot finds at its path (plugins::bind_legacy); every later boot compares against it.
+    // InsertIn (review #129): written only if still absent under the config lock, so this stale
+    // snapshot never overwrites an identity a concurrent trust-ON recorded
+    if let Some((p, k, id)) = plugins::bind_legacy(&cfg_value(), &plugins::trust_key(&root)) {
+        eprintln!("[plugins] trust {k:?}: bound to directory {id}");
+        cfg_update(&[cfgstore::Op::InsertIn(p, k, id)]);
+    }
     Ok(span_timed!(otel => "plugins_state", plugins_state_of(&root)))
 }
 
-/// restricted mode (trusted) and/or one enable toggle; answers the new state
+/// restricted mode (trusted) and/or one enable toggle; answers the new state.
+/// spawn-consent (a): any page script can invoke this, so turning trust ON
+/// for a vault that is not trusted yet is asked natively first
+/// (consent::TRUST_TITLE, the canonical vault path from Rust). Cancel = this
+/// call writes NOTHING (neither the flag nor an enable toggle in the same
+/// call) and answers the unchanged state. Turning trust OFF is never asked.
+/// G1 (PR #41): the trust epoch is read before the dialog opens and checked under the
+/// lifecycle lock the flag is written under — a Trust answer from a dialog that was open
+/// across another flip (a trust-OFF: kill_all + close_all) is discarded with an
+/// error, nothing written (desk_proc::trust_write).
+/// async: tauri runs it off the main thread, which the open dialog needs.
 #[tauri::command]
-fn plugins_set(
-    v: State<Vault>,
+async fn plugins_set(
+    win: tauri::Window,
+    v: State<'_, Vault>,
     trusted: Option<bool>,
     id: Option<String>,
     on: Option<bool>,
     otel: Option<perf::Ctx>,
 ) -> Result<serde_json::Value, String> {
     let root = cur_vault(&v).ok_or("no vault open")?;
+    // G1: the epoch before anything is read or asked (the guard is dropped before the await)
+    let seen = {
+        let life = desk_proc::lifecycle();
+        desk_proc::trust_epoch(&life)
+    };
+    // #144 toggle 12: under lockdown every vault is restricted (plugins::is_trusted_key); a trust-ON
+    // would only be written and not apply, so it is refused before anything is asked or written
+    if trusted == Some(true) && security::trust_blocked() {
+        return Err(format!("turning restricted mode off: every vault is restricted while lockdown is on {}", security::named("lockdown")));
+    }
+    // P1 (PR #42): every ON write carries `seen`, also when the vault was already trusted and
+    // nothing is asked — a trust-OFF landing after the is_trusted read makes it EAGAIN
+    let (ask, carries) = desk_proc::trust_plan(trusted == Some(true), seen, || plugins::is_trusted(&cfg_value(), &root));
+    // #251 + plgsettings (0.9.7 T2): the pins the trust question below listed (vault identity, items)
+    let mut trust_pins: Option<(String, Vec<plugin_pins::AckItem>)> = None;
+    if ask {
+        // BB2 (PR #42 round 11): the place in the question queue before trust_key (a lookup)
+        let slot = consent::admit()?;
+        let key = plugins::trust_key(&root);
+        // #127 (review #129): a root without an identity cannot be trusted — say so, do not ask
+        if trusted == Some(true) && key.id.is_none() {
+            return Err(plugins::NO_IDENTITY.into());
+        }
+        // #251: the enabled plugins this flip would run that are not allowed as they are on disk are
+        // measured now and listed IN the trust question (one native question, like stock's one
+        // confirm); Trust pins exactly that measurement with the flag. Code that changes after the
+        // measurement does not match its pin and stays refused (serve_pinned), fail closed.
+        let mut q = consent::trust_question(&key);
+        if let Some(vid) = key.id.clone() {
+            let cfg = cfg_value();
+            let damaged = plugin_pins::table(&cfg, Some(&vid)).is_err();
+            let items = pin_ack_items(&cfg, &vid, &root, plugins::enabled_ids(&root));
+            if !items.is_empty() {
+                q = consent::trust_question_with_plugins(&key, &plugin_pins::ack_text(&key.path, &items, damaged));
+                trust_pins = Some((vid, items));
+            }
+        }
+        if !consent::ask(slot, win, consent::Kind::Trust, q).await? {
+            eprintln!("[consent] trust {key:?}: cancelled, nothing written");
+            return Ok(plugins_state_of(&root));
+        }
+    }
+    let asked = carries;
     span_timed!(otel => "plugins_set", (|| -> Result<serde_json::Value, String> {
         if let Some(t) = trusted {
+            // F5/N5: held across (flag write, kill_all, close_all), the lock desk_proc_spawn holds
+            // across (trust recheck, start, register) and desk_net_listen across (check, bind, register) — no spawn can land between the write and the kill
+            // CC1 (PR #42 round 12): the trust key (canonicalize of the vault root, a path lookup)
+            // before the lock, so a stalled vault mount cannot hold up the lock this write takes
             let key = plugins::trust_key(&root);
-            cfg_update(&[cfgstore::Op::SetIn(plugins::TRUST_KEY.into(), key, serde_json::json!(t))]);
+            // #127: ON binds the entry to this directory (plugins::trust_bind: the identity written with
+            // the flag, one update); a root without an identity is refused here, before the lock, nothing written
+            let bind = plugins::trust_bind(&key, t)?;
+            let life = desk_proc::lifecycle();
+            // G1: a Trust answer that went stale while its dialog was open writes nothing
+            if let Err(e) = desk_proc::trust_write(asked, &life) {
+                eprintln!("[consent] trust {key:?}: answer from before another flip, discarded, nothing written");
+                return Err(e);
+            }
+            let mut ops = vec![cfgstore::Op::SetIn(plugins::TRUST_KEY.into(), key.path.clone(), serde_json::json!(t))];
+            if let Some(id) = bind {
+                ops.push(cfgstore::Op::SetIn(plugins::TRUST_ID_KEY.into(), key.path.clone(), serde_json::json!(id)));
+            }
+            // #251: the pins the Trust answer covered, in the same update as the flag; only for the
+            // folder identity that was asked about (a folder swapped in meanwhile gets none: fail closed)
+            let mut pinned = Vec::new();
+            if let Some((vid, items)) = trust_pins.as_ref().filter(|(vid, _)| t && key.id.as_deref() == Some(vid.as_str())) {
+                for i in items {
+                    ops.push(cfgstore::Op::PluginPinSet { vault: vid.clone(), plugin: i.id.clone(), pin: i.pin.clone() });
+                    pinned.push(i);
+                }
+            }
+            cfg_update(&ops);
+            for i in pinned {
+                eprintln!("[plugin-pins] allowed {} {} (main.js {}) with the trust answer", i.id, i.pin.version, &i.pin.main[..16]);
+            }
             if !t {
-                desk_proc::kill_all();   // flip OFF: what plugins started stops with them
-                desk_net::close_all();
+                desk_proc::kill_all(&life); // flip OFF: what plugins started stops with them
+                desk_net::close_all(&life); // N5: so do its listeners, under the lock desk_net_listen binds under
             }
         }
         if let (Some(id), Some(on)) = (id.as_deref(), on) {
@@ -3713,7 +8096,9 @@ fn plugin_io(
         "load" => plugins::read_data(&root, &id),
         "save" => plugins::write_data(&root, &id, data.as_ref().unwrap_or(&serde_json::Value::Null))
             .map(|_| serde_json::Value::Null),
-        "styles" => plugins::read_styles(&root, &id).map(|s| s.map_or(serde_json::Value::Null, serde_json::Value::String)),
+        // #251: a plugin's css is applied only while the plugin matches its pin
+        "styles" => plugins::read_styles_pinned(&root, &id, &cfg_value(), plugins::trust_key(&root).id.as_deref())
+            .map(|s| s.map_or(serde_json::Value::Null, serde_json::Value::String)),
         _ => Err(format!("plugin_io: unknown op {op:?}")),
     })
 }
@@ -3742,25 +8127,630 @@ fn plugin_vfs(
 /* ---- cp-unrestricted: child_process for plugins (desk_proc.rs). Stock lets a
    plugin spawn with the user's rights once community plugins are on; the gate
    here is the same flip, checked on every spawn: an untrusted vault starts
-   nothing. read/write/end/kill act only on ids a spawn handed out. */
+   nothing. read/write/end/kill act only on ids a spawn handed out.
+   spawn-consent (b): on top of the flip, EVERY spawn is asked natively
+   (consent::SPAWN_TITLE) with the Spec desk_proc::start will run — program,
+   args after map_arg, cwd after map_cwd, env keys. Deny = EPERM, nothing
+   forked. #74: the one exception is a spawn the user answered "Always allow this
+   program" for earlier — same vault, same plugin with the same main.js + manifest.json
+   on disk, same program with the same bytes (spawn_want, spawn_allow.rs); the grant
+   is written only by the Remember.grant closure built here, after that button.
+   scripts/consent-nobypass.sh fails the build if any path reaches
+   desk_proc::start without that question. */
+/// #74: what a plugin's spawn is, measured HERE (never taken from the page beyond the plugin
+/// id): the canonical vault, the plugin id (a valid id, enabled in this vault) with the sha256
+/// of its main.js + manifest.json on disk, the absolute program and the sha256 of the pinned
+/// file the exec will run. None = no "Always" offered (the reason is logged).
+fn spawn_want(root: &Path, plugin: Option<&str>, sp: &desk_proc::Spec) -> Option<spawn_allow::Want> {
+    let id = plugin?;
+    let why = |e: String| eprintln!("[desk] spawn {}: no Always offered for plugin {id:?}: {e}", sp.file);
+    if !plugins::valid_id(id) || !plugins::enabled_ids(root).iter().any(|e| e == id) {
+        why("not an enabled plugin of this vault".into());
+        return None;
+    }
+    let (plugin_sha256, plugin_version) = spawn_allow::plugin_fingerprint(root, id).map_err(why).ok()?;
+    let prog = sp.prog.as_ref()?;
+    let program_sha256 = spawn_allow::program_sha256(prog.stat_key(), || prog.open_read()).map_err(why).ok()?;
+    Some(spawn_allow::Want { vault: plugins::trust_key(root).path, plugin: id.to_string(), plugin_sha256, plugin_version, program: sp.file.clone(), program_sha256 })
+}
+
+/* #74 Settings > Allowed programs. The webview may LIST and REVOKE grants, never add one:
+   these two commands are the only spawnAllow surface it can reach (a grant is written only by
+   the Always answer of a native spawn dialog, desk_proc_spawn -> consent::ask). The list is
+   every grant in ~/.opensidian.json with its status re-measured from disk ("ok" | "outdated"
+   | "unknown": spawn_allow::status) and the ALWAYS_NOTE the pane shows above it.
+   async: status() reads plugin files and may hash a program; not on the main thread. */
 #[tauri::command]
-fn desk_proc_spawn(
-    v: State<Vault>,
+async fn spawn_allow_list() -> Result<serde_json::Value, String> {
+    let rows: Vec<serde_json::Value> = spawn_allow::grants(&cfg_value())
+        .iter()
+        .map(|g| {
+            let mut x = serde_json::to_value(g).unwrap_or(serde_json::Value::Null);
+            x["status"] = serde_json::Value::from(spawn_allow::status(g));
+            x
+        })
+        .collect();
+    Ok(serde_json::json!({ "note": consent::ALWAYS_NOTE, "grants": rows }))
+}
+
+/// #74: drop the grant for (vault, plugin, program); the next spawn asks again. Revoking a
+/// grant that is not there is not an error. Answers the list as it is after the revoke.
+#[tauri::command]
+async fn spawn_allow_revoke(vault: String, plugin: String, program: String) -> Result<serde_json::Value, String> {
+    cfg_update(&[cfgstore::Op::SpawnAllowRevoke { vault, plugin, program }]);
+    spawn_allow_list().await
+}
+
+/* #144 Settings › Security (security.rs, docs/security-section.md §0/§2). security_get answers
+   the stored + effective values, what forces a row and which restart-bound fields wait for a
+   restart. security_set changes ONE known boolean field: a change that LOWERS a protection
+   (security::weakens) is asked in a native dialog first (consent Kind::Security) — plugin code
+   shares this page and this command, and page script cannot answer that window. A change that
+   raises a protection is written at once. Only Op::SecuritySet writes the key. */
+#[tauri::command]
+fn security_get() -> serde_json::Value {
+    let mut r = security::report(&cfg_value());
+    // #293: the sandbox state of THIS process (off / enforced / not-enforced), shown read-only
+    r["sandbox"] = sandbox::state_json();
+    r
+}
+
+/* #144 toggle 12 "Restart now" (also JIT / canvas "Applies after restart"): a switch onto THIS
+   window's own vault. The UI has flushed every buffer (leaveVault) before calling. The child
+   gets this window's rect and a restart token naming this pid (spawn::restart_token): the
+   spawner's lock probe lets it through and the child waits for our lock (bind_vault_boot_after)
+   — so this process exits as soon as the child exists, not after it is ready. Refused while
+   nothing waits for a restart: page code cannot bounce the app at will. */
+#[tauri::command]
+async fn security_restart(app: tauri::AppHandle, win: tauri::Window, v: State<'_, Vault>) -> Result<u32, String> {
+    let pending = security::report(&cfg_value())["restartPending"].as_array().map_or(0, Vec::len);
+    if pending == 0 {
+        return Err("no Security setting is waiting for a restart".into());
+    }
+    let p = cur_vault(&v).ok_or("no vault is open in this window")?;
+    let r = switch_rect(&win)?;
+    let mut sw = switch_of(&win)?;
+    sw.token = spawn::restart_token();
+    sw.check()?;
+    let (p2, sw2) = (p.clone(), sw.clone());
+    let pid = tauri::async_runtime::spawn_blocking(move || match spawner::client() {
+        Some(c) => c.open(&p2, Some(&sw2)),
+        None => spawn_checked(&p2, Some(&sw2)),
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    eprintln!("[sec] restart: pid={} hands {} to pid={pid} token={}", std::process::id(), p.display(), sw.token);
+    // app.exit fires no CloseRequested: save this vault's rect here (as await_switch does)
+    winsize_save(&win, r, "restart");
+    app.exit(0);
+    Ok(pid)
+}
+
+/* agent access (MCP), Settings › Agent access: the stored state for this window's vault.
+   gate: trust — read only; the vault id is derived in Rust from the window's own vault
+   (filehist::vault_id of cur_vault), never taken from page args. */
+#[tauri::command]
+fn agent_get(v: tauri::State<'_, Vault>) -> Result<serde_json::Value, String> {
+    let p = cur_vault(&v).ok_or("no vault is open in this window")?;
+    let mut r = agent_report(&mcp::cfg::Key::of(&p), &p);
+    // for the connect snippets: this vault (--vault) and how this copy was installed
+    r["path"] = serde_json::json!(p.to_string_lossy());
+    // Windows: the snippets name this exe by its path (an installer puts no `opensidian` on the PATH)
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        r["exe"] = serde_json::json!(exe.to_string_lossy());
+    }
+    r["install"] = serde_json::json!(if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else if std::env::var_os("FLATPAK_ID").is_some() {
+        "flatpak"
+    } else {
+        "linux"
+    });
+    Ok(r)
+}
+
+/// the stored state as this folder sees it (an entry made for another folder at the same
+/// path reads as the defaults) + what the runtime serves now (running, sockets, clients)
+/// "fileRecovery": whether File recovery is on for this vault (agent edits need it; the
+/// page says so next to the Edit mode)
+fn agent_report(key: &mcp::cfg::Key, root: &Path) -> serde_json::Value {
+    let mut r = mcp::cfg::report(&mcp::cfg::Access::from_cfg(&cfg_value()).view(key), &key.id);
+    r["fileRecovery"] = serde_json::json!(recovery_switched_on(root));
+    if let Some(rt) = mcp::server::RUNTIME.get() {
+        r["running"] = serde_json::json!(rt.is_on());
+        r["sockets"] = serde_json::json!(rt.sockets());
+        r["clients"] = serde_json::json!(rt.clients());
+        r["tcpAddrs"] = serde_json::json!(rt.tcp_addrs().iter().map(|a| a.to_string()).collect::<Vec<_>>());
+    }
+    if r.get("running").is_none() {
+        r["running"] = serde_json::json!(false);
+        r["clients"] = serde_json::json!([]);
+    }
+    if r.get("tcpAddrs").is_none() {
+        r["tcpAddrs"] = serde_json::json!([]);
+    }
+    r
+}
+
+/* agent access: Settings › Agent access › Show token. The token is shown in a NATIVE window
+   (consent::show_token: the token once, a native Copy button writing the system clipboard);
+   the command returns nothing, so the token never reaches the page. Bounded by the page gate
+   like agent_set (one window at a time, the per-minute cap).
+   gate: the vault is the window's own (Rust), never a page arg; an entry made for another
+   folder at the same path has no token. Never logged. */
+#[tauri::command]
+async fn agent_token_show(win: tauri::Window, v: tauri::State<'_, Vault>) -> Result<(), String> {
+    let p = cur_vault(&v).ok_or("no vault is open in this window")?;
+    let key = mcp::cfg::Key::of(&p);
+    let token = mcp::cfg::native_token(&mcp::cfg::Access::from_cfg(&cfg_value()).view(&key), &key.id)
+        .ok_or("agent access: this vault has no token yet (switch the TCP port on first)")?;
+    let mut ticket = mcp::cfg::PageTicket::take()?;
+    let path = p.to_string_lossy().into_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let r = consent::show_token(&win, &path, token);
+        // closing the token window is not a Cancel: no cooldown
+        ticket.allowed();
+        drop(ticket);
+        r
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/* agent access: bring this process's agent socket server (mcp/server.rs) in line with the
+   stored settings — called once the vault is bound (boot, picker, create) and after every
+   agent_set. Not a command. The runtime is made the first time access is on (then the claim
+   spool is read); off stops it at once (sessions closed, sockets removed). The connect
+   question goes to this window through consent::ask_sync; nothing else answers it. */
+fn agent_sync(app: &tauri::AppHandle) {
+    use tauri::{Emitter, Manager};
+    let Some(root) = cur_vault(&app.state::<Vault>()) else { return };
+    let key = mcp::cfg::Key::of(&root);
+    let mut access = mcp::cfg::Access::from_cfg(&cfg_value());
+    // a config from before the per-vault switch (#563): store what the old master switch
+    // gave each vault (never more) and the marker, once, under the config lock
+    if !access.per_vault {
+        match cfg_try_update(&[cfgstore::Op::Agent(mcp::cfg::Change::Migrate)]) {
+            Ok(()) => access = mcp::cfg::Access::from_cfg(&cfg_value()),
+            Err(e) => eprintln!("[agent] storing the per-vault switches: {e}"),
+        }
+    }
+    // an entry written before per-vault access is tied to this folder on its first boot
+    // here, so a different folder later put at the same path inherits nothing
+    if let Some(b) = mcp::cfg::bind_legacy(&access, &key) {
+        match cfg_try_update(&[cfgstore::Op::Agent(b)]) {
+            Ok(()) => access = mcp::cfg::Access::from_cfg(&cfg_value()),
+            Err(e) => eprintln!("[agent] binding the entry to this folder: {e}"),
+        }
+    }
+    // only this vault's own switch serves it
+    if mcp::server::RUNTIME.get().is_none() && !access.served(&key) {
+        return;
+    }
+    let mut made = false;
+    let rt = mcp::server::RUNTIME.get_or_init(|| {
+        made = true;
+        let (ha, he, hu, hd, hp) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
+        let env = mcp::sock::Env::current();
+        let vault_id = key.id.clone();
+        let (persist_id, persist_folder) = (key.id.clone(), key.folder.clone());
+        let conf = mcp::server::Conf {
+            // next to File recovery's <app data>/history/<vault id>/, outside the vault
+            state_dir: Some(mcp::server::state_dir(&Path::new(&user_home()).join(migrate::NEW_DATA), &vault_id)),
+            vault_id,
+            folder: key.folder.clone(),
+            // Windows: without canonicalize's \\?\ prefix, the path the questions show
+            root: {
+                let r = root.canonicalize().unwrap_or_else(|_| root.clone());
+                #[cfg(windows)]
+                let r = desk_proc::plain(&r);
+                r
+            },
+            // a fresh random dir when there is no per-user runtime dir (never a name
+            // someone else could make first)
+            sock_dir: mcp::sock::serve_dir(&env).unwrap_or_else(|e| {
+                eprintln!("[agent] {e}");
+                mcp::sock::dir_for(&env)
+            }),
+            uid: env.uid,
+            ask: Arc::new(move |k, q| match ha.webview_windows().values().next() {
+                Some(w) => consent::ask_sync(&w.as_ref().window(), k, q),
+                None => false, // no window to ask in: no
+            }),
+            // a refused call (mcp::denied): the same window, never queued behind another question
+            ask_denied: Arc::new(move |q| match hd.webview_windows().values().next() {
+                Some(w) => consent::ask_denied_sync(&w.as_ref().window(), q),
+                None => mcp::denied::Reply::NotShown,
+            }),
+            // what the user's answer stores (Allow always / Always deny): validated changes,
+            // written to this folder's entry through the one config writer, then in force
+            persist: Arc::new(move |changes: Vec<mcp::cfg::Change>| {
+                let mut ops = Vec::new();
+                if let Some(folder) = persist_folder.clone() {
+                    ops.push(cfgstore::Op::Agent(mcp::cfg::Change::Bind { vault: persist_id.clone(), folder }));
+                }
+                ops.extend(changes.iter().cloned().map(cfgstore::Op::Agent));
+                cfg_try_update(&ops)?;
+                eprintln!("[agent] set from a denied-call answer {changes:?}");
+                agent_sync(&hp);
+                Ok(())
+            }),
+            events: Arc::new(move |name: &str, payload: &serde_json::Value| {
+                // the title marker follows the session table: on while >= 1 agent is connected
+                if name == mcp::server::EV_SESSIONS {
+                    let on = payload["clients"].as_array().is_some_and(|c| !c.is_empty());
+                    if audiorec::agent_set_on(on) {
+                        agent_indicator(&he);
+                    }
+                }
+                let _ = he.emit(name, payload.clone());
+            }),
+        };
+        let shared = Arc::new(mcp::host::Shared::default());
+        // ui_show / command_run: a typed agent:intent event, never text the page evaluates
+        *shared.ui.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |ev: &serde_json::Value| {
+            !hu.webview_windows().is_empty() && hu.emit("agent:intent", ev.clone()).is_ok()
+        }));
+        let v = app.state::<Vault>();
+        mcp::server::Runtime::new(conf, Arc::clone(&v.index), shared)
+    });
+    if let Err(e) = rt.apply(&access) {
+        eprintln!("[agent] {e}");
+    }
+    if made {
+        // the spool is read on its own thread, never on the one that starts the app, and after
+        // apply: claims are taken only while access is on for this vault
+        let (srt, dir) = (Arc::clone(rt), mcp::bridge::spool_dir(Path::new(&user_home())));
+        let spawned = std::thread::Builder::new().name("agent-spool".into()).spawn(move || {
+            let n = srt.ingest_spool(&dir);
+            if n > 0 {
+                eprintln!("[agent] {n} spooled claim(s) submitted");
+            }
+        });
+        if let Err(e) = spawned {
+            eprintln!("[agent] spool: {e}");
+        }
+    }
+}
+
+/* agent access: the window title marker (audiorec::AGENT_MARK, "● Agent connected — …", first) while an
+   agent is connected, set from Rust like the recording mark (rec_indicator): Linux = a GTK
+   notify::title hook per app window re-applies it on every title change, so the page's own
+   setTitle cannot drop it; removed with the mark when the last session ends. macOS / other = a
+   thread re-applies it every REC_MARK_TICK while connected. Not a command. */
+#[cfg(target_os = "linux")]
+thread_local! {
+    static AGENT_TITLE_HOOK: std::cell::RefCell<std::collections::HashMap<String, gtk::glib::SignalHandlerId>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(target_os = "linux")]
+fn agent_indicator(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    for w in app.webview_windows().into_values() {
+        let w2 = w.clone();
+        let r = w.run_on_main_thread(move || {
+            use gtk::glib::prelude::ObjectExt;
+            use gtk::prelude::GtkWindowExt;
+            let Ok(gw) = w2.gtk_window() else { return };
+            let lab = w2.label().to_string();
+            let l2 = lab.clone();
+            // title_with = all three marks in one order (recording, camera, agent marker)
+            let fix = move |gw: &gtk::ApplicationWindow| {
+                let cur = gw.title().map(|t| t.to_string()).unwrap_or_default();
+                if let Some(t) = audiorec::title_with(&cur, audiorec::indicator_on(&l2), audiorec::cam_on(&l2)) {
+                    gw.set_title(&t);
+                }
+            };
+            let on = audiorec::agent_on();
+            AGENT_TITLE_HOOK.with(|h| {
+                let mut h = h.borrow_mut();
+                if let Some(id) = h.remove(&lab) {
+                    gw.disconnect(id);
+                }
+                fix(&gw);
+                if on {
+                    let id = gw.connect_notify_local(Some("title"), move |gw, _| fix(gw));
+                    h.insert(lab, id);
+                }
+            });
+        });
+        if let Err(e) = r {
+            eprintln!("[agent] title suffix not applied: {e}");
+        }
+    }
+    eprintln!("[agent] title suffix {}", if audiorec::agent_on() { "on" } else { "off" });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn agent_indicator(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let fix = |app: &tauri::AppHandle| {
+        for w in app.webview_windows().into_values() {
+            if let Ok(cur) = w.title() {
+                if let Some(t) = audiorec::title_with(&cur, audiorec::indicator_on(w.label()), audiorec::cam_on(w.label())) {
+                    let _ = w.set_title(&t); // reason: a window being destroyed takes its title with it
+                }
+            }
+        }
+    };
+    fix(app);
+    if audiorec::agent_on() {
+        let a = app.clone();
+        std::thread::spawn(move || {
+            while audiorec::agent_on() {
+                fix(&a);
+                std::thread::sleep(audiorec::REC_MARK_TICK);
+            }
+            fix(&a); // the last session ended: take the suffix down
+        });
+    }
+    eprintln!("[agent] title suffix {}", if audiorec::agent_on() { "on" } else { "off" });
+}
+
+/* agent access: end one connected agent session (Settings › Agent access › Connected clients).
+   gate: trust — it only takes access away; the id names a session in Rust's own table of this
+   process's vault (nothing from the page reaches a path or a socket). */
+#[tauri::command]
+fn agent_revoke(id: u64) -> bool {
+    mcp::server::RUNTIME.get().is_some_and(|rt| rt.revoke(id))
+}
+
+/* agent access: the activity feed (every agent call of this process's vault, oldest first).
+   gate: trust — read only, Rust's own in-memory log; no page args. */
+#[tauri::command]
+fn agent_activity() -> Vec<serde_json::Value> {
+    mcp::server::RUNTIME.get().map(|rt| rt.activity()).unwrap_or_default()
+}
+
+/* agent access (MCP): one settings change, or one Save of several ({"batch": [...]}).
+   gate: consent — EVERY change asked for by a page (the Settings page, a plugin, the devtools:
+   switching on AND off, mode up AND down, tools, commands, folders, the TCP port, its address,
+   names and token, the Read all / Write all switches) is written only after the native Agent
+   dialog's Allow, which shows the vault and each change as before -> after (mcp::cfg::
+   page_question). One request = one dialog. The page gate (mcp::cfg::PAGE_GATE: one open, a
+   cooldown after Cancel, a per-minute cap) bounds the requests instead of the shared consent
+   queue. Cancel is the default and writes nothing; nothing answers it for the user. The vault
+   is the window's own (Rust), never a page arg; the state goes to cfgstore, never .obsidian/. */
+#[tauri::command]
+async fn agent_set(win: tauri::Window, v: tauri::State<'_, Vault>, change: serde_json::Value) -> Result<serde_json::Value, String> {
+    let p = cur_vault(&v).ok_or("no vault is open in this window")?;
+    let key = mcp::cfg::Key::of(&p);
+    let id = key.id.clone();
+    let changes = mcp::cfg::changes_from_page(&change, &id)?;
+    for c in &changes {
+        mcp::cfg::require_identity(&key, c)?;
+    }
+    // decided against this folder's view: an entry of another folder at this path counts
+    // as absent (off)
+    let stored = mcp::cfg::Access::from_cfg(&cfg_value()).view(&key);
+    let token_missing = stored.vault(&id).tcp.token.is_empty();
+    let path = p.to_string_lossy().into_owned();
+    let Some((changes, q)) = mcp::cfg::page_question(&stored, changes, &path, &id)? else {
+        // nothing would change: nothing asked, nothing written
+        return Ok(agent_report(&key, &p));
+    };
+    // a second request while one is open, one during the cooldown or over the cap: refused
+    let mut ticket = mcp::cfg::PageTicket::take()?;
+    let app = tauri::Manager::app_handle(&win).clone();
+    let (yes, ticket) = tauri::async_runtime::spawn_blocking(move || {
+        let yes = consent::ask_page_sync(&win, &ticket, q);
+        if yes {
+            ticket.allowed();
+        }
+        (yes, ticket)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    drop(ticket);
+    if yes {
+        let mut ops = Vec::new();
+        // every per-vault change is written to an entry bound to THIS folder (a Bind
+        // replaces an entry of another folder with a fresh, off one)
+        if let Some(folder) = key.folder.clone() {
+            if changes.iter().any(|c| c.vault().is_some()) {
+                ops.push(cfgstore::Op::Agent(mcp::cfg::Change::Bind { vault: id.clone(), folder }));
+            }
+        }
+        let tcp_on = changes.iter().any(|c| matches!(c, mcp::cfg::Change::TcpOn { on: true, .. }));
+        let token_given = changes.iter().any(|c| matches!(c, mcp::cfg::Change::TcpToken { .. }));
+        ops.extend(changes.iter().cloned().map(cfgstore::Op::Agent));
+        // the first time TCP goes on, the vault gets its token (OS RNG, config only)
+        if tcp_on && token_missing && !token_given {
+            let token = mcp::cfg::new_token();
+            if token.is_empty() {
+                return Err("agent access: no OS randomness for a token; TCP stays off".into());
+            }
+            ops.push(cfgstore::Op::Agent(mcp::cfg::Change::TcpToken { vault: id.clone(), token }));
+        }
+        cfg_try_update(&ops)?;
+        eprintln!("[agent] set {changes:?}"); // a token prints redacted (cfg::Secret)
+    } else {
+        eprintln!("[agent] set: cancelled in the confirm, nothing written");
+    }
+    // in force now: on binds, off closes every session and removes the socket, a policy
+    // change reaches every live session (mcp/server.rs)
+    agent_sync(&app);
+    Ok(agent_report(&key, &p))
+}
+
+#[tauri::command]
+async fn security_set(win: tauri::Window, field: String, on: bool) -> Result<serde_json::Value, String> {
+    let (field, on) = security::validate(&field, on)?;
+    let stored = security::Sec::from_cfg(&cfg_value());
+    if security::weakens(stored, field, on) {
+        let slot = consent::admit()?;
+        if !consent::ask(slot, win.clone(), consent::Kind::Security, consent::security_question(field, on)).await? {
+            eprintln!("[sec] set {field}={on}: cancelled in the confirm, nothing written");
+            return Ok(security::report(&cfg_value()));
+        }
+    }
+    cfg_update(&[cfgstore::Op::SecuritySet(field.into(), on)]);
+    eprintln!("[sec] set {field}={on}");
+    // toggle 11 (and the plugin-visible snapshot): the page re-reads security_get whoever called
+    // this; ui/security.js unloads an engine that just went off while it is in the page
+    {
+        use tauri::Emitter;
+        let _ = win.emit("security-changed", field);
+    }
+    // toggle 5 live: WebGL itself, HTML canvas (forces it off) — the webview follows at once
+    let applied = security::PAGE_WEBGL.load(std::sync::atomic::Ordering::SeqCst);
+    if let Some(gl) = security::webgl_change(&security::effective(&cfg_value()), applied) {
+        use tauri::{Emitter, Manager};
+        match win.app_handle().get_webview_window(win.label()) {
+            Some(w) => sec_webgl(&w, gl),
+            None => eprintln!("[sec] webgl={gl}: no webview window {}", win.label()),
+        }
+        // whoever moved it (the pane, or a script calling the command): the page's graphs follow
+        let _ = win.emit("security-webgl", gl);
+    }
+    // toggle 6 live: add / remove OUR canvas user script (next page load; security.js reloads)
+    let fixed = security::CANVAS_FIXED.load(std::sync::atomic::Ordering::SeqCst);
+    let live = security::CANVAS_LIVE.load(std::sync::atomic::Ordering::SeqCst);
+    if let Some(add) = security::canvas_change(&security::effective(&cfg_value()), fixed, live) {
+        use tauri::Manager;
+        match win.app_handle().get_webview_window(win.label()) {
+            Some(w) => sec_canvas(&w, add),
+            None => eprintln!("[sec] canvas off={add}: no webview window {}", win.label()),
+        }
+    }
+    // toggle 9 live: the native gate + the WebKit setting follow the effective value at once
+    let clip = security::effective(&cfg_value()).sec.app_clipboard;
+    if clip != security::PAGE_APPCLIP.load(std::sync::atomic::Ordering::SeqCst) {
+        use tauri::Manager;
+        match win.app_handle().get_webview_window(win.label()) {
+            Some(w) => sec_clip(&w, clip),
+            None => eprintln!("[sec] appClipboard={clip}: no webview window {}", win.label()),
+        }
+    }
+    Ok(security::report(&cfg_value()))
+}
+
+/// #295 Settings › Security › Microphone = "ask" | "always" | "off": validated; a change that lowers
+/// a protection (off -> ask, off / ask -> always) asks the native Security confirm first and is
+/// written only after Lower protection (security::mic_decide); a revoke (always -> ask / off,
+/// ask -> off) is written at once with no dialog; only Op::SecurityMic writes it
+#[tauri::command]
+async fn security_mic_set(win: tauri::Window, value: String) -> Result<serde_json::Value, String> {
+    let m = security::mic_validate(&value)?;
+    let stored = security::mic_stored(&cfg_value());
+    let mut confirmed = false;
+    if security::mic_weakens(stored, m) {
+        let slot = consent::admit()?;
+        confirmed = consent::ask(slot, win.clone(), consent::Kind::Security, consent::security_mic_question(m)).await?;
+    }
+    let Some(m) = security::mic_decide(stored, m, confirmed) else {
+        eprintln!("[sec] set microphone={}: cancelled in the confirm, nothing written", m.as_str());
+        return Ok(security::report(&cfg_value()));
+    };
+    cfg_update(&[cfgstore::Op::SecurityMic(m.as_str().into())]);
+    eprintln!("[sec] set microphone={}", m.as_str());
+    {
+        use tauri::Emitter;
+        let _ = win.emit("security-changed", security::MIC_FIELD);
+    }
+    Ok(security::report(&cfg_value()))
+}
+
+/// devaccess: one Settings › Security › Device access row (security::DEV_ROWS) = "ask" | "always" |
+/// "off": validated (known row, known value); a weakening change (off -> ask, off / ask -> always)
+/// asks the native Security confirm first and is written only after Lower protection
+/// (security::dev_decide); a revoke is written at once with no dialog; only Op::SecurityDev writes it.
+/// Keyed by the row alone: nothing the page reports (plugin id, vault, origin) enters the decision.
+#[tauri::command]
+async fn security_dev_set(win: tauri::Window, field: String, value: String) -> Result<serde_json::Value, String> {
+    let (f, m) = security::dev_validate(&field, &value)?;
+    let stored = security::dev_stored(&cfg_value(), f);
+    let mut confirmed = false;
+    if security::mic_weakens(stored, m) {
+        let slot = consent::admit()?;
+        confirmed = consent::ask(slot, win.clone(), consent::Kind::Security, consent::security_dev_question(f, m)).await?;
+    }
+    let Some(m) = security::dev_decide(stored, m, confirmed) else {
+        eprintln!("[sec] set {f}={}: cancelled in the confirm, nothing written", m.as_str());
+        return Ok(security::report(&cfg_value()));
+    };
+    cfg_update(&[cfgstore::Op::SecurityDev(f.into(), m.as_str().into())]);
+    eprintln!("[sec] set {f}={}", m.as_str());
+    {
+        use tauri::Emitter;
+        let _ = win.emit("security-changed", f);
+    }
+    Ok(security::report(&cfg_value()))
+}
+
+#[tauri::command]
+async fn desk_proc_spawn(
+    win: tauri::Window,
+    v: State<'_, Vault>,
     file: String,
     args: Option<Vec<String>>,
     cwd: Option<String>,
     env: Option<std::collections::BTreeMap<String, String>>,
+    plugin: Option<String>,
+    verbatim: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let root = cur_vault(&v).ok_or("no vault open")?;
     if !plugins::is_trusted(&cfg_value(), &root) {
         return Err("EPERM: restricted mode, plugins cannot start programs".into());
     }
+    spawn_allowed("spawn", plugin.as_deref())?;
+    // Windows only (Spec::verbatim): Node ignores windowsVerbatimArguments elsewhere, so do we
+    let verbatim = cfg!(windows) && verbatim.unwrap_or(false); // #144 toggle 10: before admit = no dialog
+    // BB2 (PR #42 round 11): the place in the question queue FIRST — beyond MAX_IN_FLIGHT this is
+    // EBUSY before any lookup or pin (resolve), no fs work, no fd opened; ask demands the slot
+    let slot = consent::admit()?;
     let args: Vec<String> = args.unwrap_or_default().iter().map(|a| desk_proc::map_arg(&root, a)).collect();
-    let sp = desk_proc::Spec { file, args, cwd: desk_proc::map_cwd(&root, cwd.as_deref()), env: env.unwrap_or_default().into_iter().collect() };
+    let sp = desk_proc::Spec { file, args, cwd: desk_proc::map_cwd(&root, cwd.as_deref()), root: root.clone(), env: env.unwrap_or_default().into_iter().collect(), argv0: None, verbatim, path: None, prog: None, dir: None };
+    consent::check_env(&sp)?; // F6 + Q4: an env, or program + args + cwd, over the cap is refused, nothing asked
+    let sp = consent::resolve(sp)?; // F1: file = the absolute path the dialog names and exec runs
+    // #74: "Always allow this program" is offered only when the spawn names an enabled plugin of
+    // this vault whose main.js + manifest.json fingerprint from disk, and the pinned program
+    // hashes. Anything less = the question is asked as before, Deny / Allow once only.
+    let q = match spawn_want(&root, plugin.as_deref(), &sp) {
+        Some(want) => {
+            let (w1, w2) = (want.clone(), want.clone());
+            let remember = consent::Remember {
+                granted: Box::new(move || spawn_allow::granted(&cfg_value(), &w1)),
+                grant: Box::new(move || {
+                    let added = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    eprintln!("[desk] spawn {}: always allowed for plugin {} (vault {})", w2.program, w2.plugin, w2.vault);
+                    cfg_update(&[cfgstore::Op::SpawnAllowAdd(w2.grant(added))]);
+                }),
+            };
+            consent::spawn_question_always(&sp, &want.plugin, &want.plugin_version, remember)
+        }
+        None => consent::spawn_question(&sp),
+    };
+    if !consent::ask(slot, win, consent::Kind::Spawn, q).await? {
+        eprintln!("[desk] spawn {} {:?} cwd={}: denied by the user", sp.file, sp.args, sp.cwd.display());
+        return Err(format!("EPERM: spawn {} denied by the user", sp.file));
+    }
+    // Q1 (PR #42 round 4): every filesystem lookup of a PATH entry (the child PATH is
+    // canonicalized entry by entry) happens HERE, before the lock: a stalled mount in a
+    // plugin's PATH cannot hold up a trust-OFF waiting on the lifecycle lock
+    let sp = desk_proc::prepare(sp, std::env::var_os("PATH"));
+    // CC1 (PR #42 round 12): so is the vault's trust key (canonicalize of the root). DD1 (round 13):
+    // the trust epoch is read BEFORE that key; a trust write since (a trust-OFF for a root retargeted
+    // in between, its kill_all already run) makes this EAGAIN under the lock, nothing started
+    let seen = desk_proc::trust_epoch_now();
+    let key = plugins::trust_key(&root);
+    // F5: (recheck, start, register) under the lock plugins_set holds across a trust-OFF
+    // (flag write, kill_all): the flip may have gone OFF while the question was open
+    let life = desk_proc::lifecycle();
+    seen.unmoved(&life)?;
+    if !plugins::is_trusted_key(&cfg_value(), &key) {
+        return Err("EPERM: restricted mode, plugins cannot start programs".into());
+    }
     eprintln!("[desk] spawn {} {:?} cwd={}", sp.file, sp.args, sp.cwd.display());
-    let run = span_timed!("desk_proc_spawn", desk_proc::start(sp))?;
+    let run = span_timed!("desk_proc_spawn", desk_proc::start(sp, &life))?;
     let pid = run.pid();
-    Ok(serde_json::json!({ "id": desk_proc::register(run), "pid": pid }))
+    let id = desk_proc::register(run, &life);
+    drop(life);
+    Ok(serde_json::json!({ "id": id, "pid": pid }))
 }
 
 #[tauri::command]
@@ -3794,14 +8784,24 @@ fn desk_proc_kill(id: u64, signal: Option<String>) -> Result<bool, String> {
 /* ---- cp-unrestricted: TCP listeners for plugins (desk_net.rs) — node net /
    http servers (slides preview, local-rest-api). Same gate as child_process:
    the vault's trust flip, checked on every listen; socket ops act only on ids
-   a listener of this app handed out. */
+   a listener of this app handed out. N5 (PR #41): the check, the bind and the
+   register run under the lifecycle lock plugins_set holds across a trust-OFF
+   (flag write, close_all), so a listen that passed its check cannot register
+   after close_all and stay bound (desk_net::listen_trusted). */
 #[tauri::command]
-fn desk_net_listen(v: State<Vault>, host: Option<String>, port: u16) -> Result<serde_json::Value, String> {
+fn desk_net_listen(v: State<Vault>, host: Option<String>, port: u16, plugin: Option<String>) -> Result<serde_json::Value, String> {
     let root = cur_vault(&v).ok_or("no vault open")?;
-    if !plugins::is_trusted(&cfg_value(), &root) {
-        return Err("EPERM: restricted mode, plugins cannot open servers".into());
-    }
-    let (id, s) = span_timed!("desk_net_listen", desk_net::listen(host.as_deref().unwrap_or(""), port))?;
+    plugin_net_allowed("net.createServer", plugin.as_deref())?; // #144 toggles 3+2: a listener is a network surface too
+    // CC1 (PR #42 round 12, CodeAnt): listen_trusted calls `trusted` a second time UNDER the
+    // lifecycle lock (desk_net::listen_trusted_via). The trust key canonicalizes the vault root (a
+    // path lookup: a stalled FUSE/NFS vault stands still in it), so it is computed HERE, before
+    // listen_trusted; the closure only reads the config and compares keys — the lock walks no path.
+    // DD1 (round 13): the trust epoch read BEFORE the key; listen_trusted refuses under the lock
+    // (EAGAIN, nothing bound) when a trust write landed since — e.g. a trust-OFF for a retargeted root
+    let seen = desk_proc::trust_epoch_now();
+    let key = plugins::trust_key(&root);
+    let trusted = || plugins::is_trusted_key(&cfg_value(), &key);
+    let (id, s) = span_timed!("desk_net_listen", desk_net::listen_trusted(seen, trusted, host.as_deref().unwrap_or(""), port))?;
     eprintln!("[desk] listen {}:{} id={id}", s.address, s.port);
     Ok(serde_json::json!({ "id": id, "port": s.port, "address": s.address }))
 }
@@ -3852,11 +8852,12 @@ fn desk_sock_destroy(id: u64) -> Result<(), String> {
    every request. Stock requestUrl reaches any host without CORS; ours does that
    for http://, https:// is refused until a TLS client is a pinned dependency. */
 #[tauri::command]
-async fn desk_http_request(v: State<'_, Vault>, req: desk_http::Req) -> Result<desk_http::Resp, String> {
+async fn desk_http_request(v: State<'_, Vault>, req: desk_http::Req, plugin: Option<String>) -> Result<desk_http::Resp, String> {
     let root = cur_vault(&v).ok_or("no vault open")?;
     if !plugins::is_trusted(&cfg_value(), &root) {
         return Err("EPERM: restricted mode, plugins cannot make requests".into());
     }
+    plugin_net_allowed("requestUrl", plugin.as_deref())?; // #144 toggles 3+2
     let what = format!("{} {}", req.method.as_deref().unwrap_or("GET"), req.url.split('?').next().unwrap_or(""));
     let r = tauri::async_runtime::spawn_blocking(move || desk_http::request(&req)).await.map_err(|e| e.to_string())?;
     match &r {
@@ -3871,45 +8872,83 @@ async fn desk_http_request(v: State<'_, Vault>, req: desk_http::Req) -> Result<d
    opener with the user's rights; so does this (xdg-open, no shell). "/vault/x"
    is the vault's real path (getBasePath), as for child_process cwd. op "vault"
    (top5-func: app.openWithDefaultApp) takes a vault path and is confined to the
-   vault (desk_proc::vault_open_target). */
+   vault (desk_proc::vault_open_target). G3 (PR #41): xdg-open runs whatever a local
+   target maps to (.desktop Exec=, scripts, executables, custom scheme handlers), so every
+   target but an http(s)/mailto URL is asked first through the spawn dialog — program
+   xdg-open (resolved like any spawn), the target in full, asked every time — and Deny is
+   EPERM with nothing started (desk_proc::shell_target says which). async: the dialog.
+   P4 (PR #42): the dialog shows the target's final path (symlinks resolved), its identity
+   (dev/ino/mode/size/mtime/ctime) is recorded before asking, and desk_proc::shell_open re-checks
+   it right before the exec: a file replaced or swapped for a symlink while the dialog was
+   open is refused (EPERM), not opened. RESIDUAL WINDOW: from that recheck to xdg-open's own
+   open of the path (fork/exec of xdg-open, then its handler opens by name) a swap is still
+   possible — xdg-open has no open-by-fd interface; see desk_proc::ShellOpen.
+   R1: a directory target is the same directory while (dev, ino, mode) are — a sibling saved
+   meanwhile does not refuse it. R4: xdg-open (asked or not) runs in "/" with PATH cut to its
+   absolute entries (desk_proc::Launch). R5: the question is consent::open_question — it names
+   the target, says opening it may run it, and does not claim a plugin asks. */
 #[tauri::command]
-fn desk_shell(v: State<Vault>, op: String, target: String) -> Result<(), String> {
+async fn desk_shell(win: tauri::Window, v: State<'_, Vault>, op: String, target: String) -> Result<(), String> {
     let root = cur_vault(&v).ok_or("no vault open")?;
     if !plugins::is_trusted(&cfg_value(), &root) {
         return Err("EPERM: restricted mode, plugins cannot use the shell".into());
     }
-    let arg = match op.as_str() {
-        "external" => {
-            let scheme = target.split(':').next().unwrap_or("");
-            let ok = target.contains(':') && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-                && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-            if !ok {
-                return Err(format!("EINVAL: not a URL: {target}"));
-            }
-            std::ffi::OsString::from(&target)
+    spawn_allowed(&format!("shell {}", security::plugin_label(&op)), None)?; // #144 toggle 10: every op execs xdg-open
+    if ext_ok(&target, false) {
+        net_allowed("openExternal")?; // #144 toggle 3: a plugin's URL open is the browser's network; no confirm path from a plugin
+    }
+    // 06-W6-1/2/5: Windows decides on the plugin's own string first: no UNC/WebDAV name reaches a
+    // filesystem call (shell_prepare canonicalizes), no scheme but http(s)/mailto, no type that runs
+    #[cfg(windows)]
+    win_shell_gate(&root, &op, &target)?;
+    // BB2 (PR #42 round 11): the place in the question queue FIRST, then the target and the
+    // opener (resolved + pinned) — beyond MAX_IN_FLIGHT, EBUSY with no lookup and no fd opened
+    let desk_proc::ShellPrep { slot, opener, target: t, ask } = desk_proc::shell_prepare(&root, &op, &target)?;
+    if ask {
+        // Y1/AA1: resolve pinned xdg-open; it is exec'd through THAT open file (its fd), never the
+        // pathname again — a file swapped in at the path during the dialog is never run (EPERM)
+        // R5: the open question (names the target, says it may run it; neutral about who asks)
+        if !consent::ask(slot, win, consent::Kind::Spawn, consent::open_question(&opener, &t.arg)).await? {
+            eprintln!("[desk] shell {op} {:?}: denied by the user", t.arg);
+            return Err(format!("EPERM: open {} denied by the user", t.arg));
         }
-        "path" => desk_proc::map_cwd(&root, Some(&target)).into_os_string(),
-        // app.openWithDefaultApp: vault paths only, symlinks resolved and confined to the vault
-        "vault" => desk_proc::vault_open_target(&root, &target)?.into_os_string(),
-        "reveal" => {
-            let p = desk_proc::map_cwd(&root, Some(&target));
-            p.parent().map(|d| d.to_path_buf()).unwrap_or(p).into_os_string()
-        }
-        _ => return Err(format!("EINVAL: unknown shell op {op}")),
-    };
-    eprintln!("[desk] shell {op} {}", arg.to_string_lossy());
-    std::process::Command::new("xdg-open")
-        .arg(&arg)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|mut c| {
-            std::thread::spawn(move || {
-                let _ = c.wait();   // reap it, no zombie
-            });
-        })
-        .map_err(|e| format!("ENOENT: xdg-open: {e}"))
+    } else {
+        drop(slot); // an http(s)/mailto URL: nothing asked, the place is given back
+    }
+    // Q1 (PR #42 round 4): the opener's cleaned PATH (canonicalize of every entry) before the lock;
+    // BB1: so is the vault's trust key (canonicalize of the root) — the lock walks no path
+    let opener_path = desk_proc::opener_path(std::env::var_os("PATH"), &root);
+    // DD1 (round 13): the trust epoch BEFORE the key; shell_open refuses under the lock (EAGAIN,
+    // nothing opened) when a trust write landed since
+    let seen = desk_proc::trust_epoch_now();
+    let key = plugins::trust_key(&root);
+    eprintln!("[desk] shell {op} {}", t.arg);
+    // BB1: shell_open = the target's identity recheck (a path lookup) BEFORE the lifecycle lock,
+    // then under it the trust recheck (the flip may have gone OFF while the question was open, F5),
+    // the opener's fd-only check and the exec. P4: R4: cwd "/", PATH absolute entries only.
+    // AA1: the opener is exec'd by its held fd (l.program()), rechecked in pre_exec (l.apply)
+    #[cfg(windows)]
+    let r = desk_proc::shell_open(seen, &t, &opener, opener_path, || plugins::is_trusted_key(&cfg_value(), &key), |_l| {
+        // ShellExecuteW: the approved target is ONE LPCWSTR, never cmd.exe (the opener the question named
+        // is explorer.exe, pinned and rechecked above; the shell, not that file, performs the open)
+        win_exec_target_ok(&t.arg)?; // 06-W6-2/5: the exact string ShellExecute gets, once more
+        win_shell_execute(std::ffi::OsStr::new(&t.arg), "open")
+    });
+    #[cfg(unix)]
+    let r = desk_proc::shell_open(seen, &t, &opener, opener_path, || plugins::is_trusted_key(&cfg_value(), &key), |l| {
+        let mut cmd = std::process::Command::new(l.program());
+        l.apply(&mut cmd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        cmd.spawn().map_err(|e| desk_proc::opener_err(&opener.file, &e))
+    })
+    .map(|mut c| {
+        std::thread::spawn(move || {
+            let _ = c.wait();   // reap it, no zombie
+        });
+    });
+    if let Err(e) = &r {
+        eprintln!("[desk] shell {op} {}: {e}", t.arg);
+    }
+    r
 }
 
 /* ---- themefs R5 (themes): the listing predicate is the oracle's, verbatim
@@ -3978,16 +9017,32 @@ fn set_quickfont(v: State<Vault>, size: Option<i64>, action: Option<bool>) -> Re
    (docs/fontset/recon.md REQ-8..15). get_fonts/set_font: three strings in the
    vault's small appearance.json — the get_quickfont class, OUT_OF_SCOPE_CMD in
    perf-coverage.sh. font_families shells out to fc-list (fixed argv, no
-   shell, D2) and grows with the installed fonts, so it is span-timed. */
+   shell, D2) and grows with the installed fonts, so it is span-timed.
+   #439: the same pair carries Appearance > Window corners, kind "corners" =
+   appearance.json "opensidianWindowCorners" (themefs::window_corners: "round" |
+   "square", absent = round) — one more small string of the same file, so no new
+   command (the command surface and its perf-coverage pin stay as they are).
+   #538: Appearance > Font "Cursor style" rides the same pair, kind "caret" =
+   appearance.json "opensidianCaretStyle" (themefs::caret_style: integer 0..6, absent /
+   unknown = 0 Default; set_caret_style accepts one digit "0".."6" only). */
 #[tauri::command]
 fn get_fonts(v: State<Vault>) -> Result<std::collections::BTreeMap<String, String>, String> {
     let root = cur_vault(&v).ok_or("no vault open")?;
-    Ok(themefs::fonts(&root).into_iter().map(|(k, s)| (k.to_string(), s)).collect())
+    let mut m: std::collections::BTreeMap<String, String> = themefs::fonts(&root).into_iter().map(|(k, s)| (k.to_string(), s)).collect();
+    m.insert("corners".into(), themefs::window_corners(&root).into());
+    m.insert("caret".into(), themefs::caret_style(&root).to_string());
+    Ok(m)
 }
 
 #[tauri::command]
 fn set_font(v: State<Vault>, kind: String, value: String) -> Result<(), String> {
     let root = cur_vault(&v).ok_or("no vault open")?;
+    if kind == "corners" {
+        return themefs::set_window_corners(&root, &value);
+    }
+    if kind == "caret" {
+        return themefs::set_caret_style(&root, &value);
+    }
     themefs::set_font(&root, &kind, &value)
 }
 
@@ -4280,6 +9335,20 @@ fn lines_with_offsets(content: &str) -> impl Iterator<Item = (usize, &str, u32)>
 }
 
 fn search_docs<'a>(docs: impl IntoIterator<Item = (&'a str, &'a str, &'a [String])>, query: &str) -> Vec<SearchHit> {
+    // #119: `[key]` / `[key:value]` (stock's property search; the Properties view's click)
+    // -> one hit per note on its frontmatter line for the key
+    if let Some((key, val)) = props::prop_query(query) {
+        let mut out = Vec::new();
+        for (name, content, _) in docs {
+            let Some(ln) = props::prop_hit(content, &key, val.as_deref()) else { continue };
+            let Some((_, l, base)) = lines_with_offsets(content).nth(ln) else { continue };
+            out.push(SearchHit { note: name.to_string(), line: ln as u32, snippet: l.trim().chars().take(200).collect(), offset: base, len: 0 });
+            if out.len() >= 500 {
+                break;
+            }
+        }
+        return out;
+    }
     let (want, text) = split_query(query);
     let q = text.to_lowercase();
     let mut out = Vec::new();
@@ -4437,6 +9506,20 @@ enum BmNode {
     /// is Obsidian's `path` = name + ".md". `title` is Obsidian's optional display
     /// alias — we never author one, we never lose one.
     File { name: String, title: Option<String>, x: BmExtra },
+    /// issue #44: a bookmarked PDF. `path` is Obsidian's `path` verbatim (it
+    /// keeps its extension). Painted, and a click opens it in the PDF view; it
+    /// is never a note NAME, so list_bookmarks and the rename walk skip it.
+    /// issue #31: every other FILE path stock bookmarks the same way — a canvas, a base, any
+    /// plugin file (docs/recon-bm31 D3). One variant: a PDF is the `.pdf` case of it.
+    Path { path: String, title: Option<String>, x: BmExtra },
+    /// issue #31: stock's `{"type":"graph","ctime","title","options"}` (D1), plus our `local`
+    /// key for a local graph (D2). `options`/`local` ride in `x.keys`, in file order, so a
+    /// stock item is re-emitted byte-for-byte; the pane reads them off `graph_spec`.
+    Graph { title: Option<String>, x: BmExtra },
+    /// issue #579: stock's `{"type":"folder","ctime","path"}` — a bookmarked FOLDER. `path` is the
+    /// vault-relative folder path (no trailing slash). Painted with `folder: true`; a click reveals it
+    /// in the explorer; a moved folder takes it along (bm_folder_moved).
+    Folder { path: String, title: Option<String>, x: BmExtra },
     Group { title: String, items: Vec<BmNode>, x: BmExtra },
     /// an entry our model cannot express — Obsidian's `search`, a non-.md path,
     /// a future type. Not painted, not addressable, written back verbatim.
@@ -4456,7 +9539,7 @@ impl BmNode {
    `depth`, so the UI never walks a tree and cannot invent an order the file
    does not have; `kind` is "f" or "g" and R4X.5 `[bmt:]` publishes exactly
    this pair per row. */
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
 struct BmRow {
     kind: String,
     depth: usize,
@@ -4471,6 +9554,19 @@ struct BmRow {
     /// for a group without a numeric ctime (folds in memory only, not persisted).
     #[serde(skip_serializing_if = "Option::is_none")]
     ctime: Option<String>,
+    /// issue #44: a PDF bookmark (`name` = its vault path, extension kept)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pdf: bool,
+    /// issue #31: a non-note FILE row (canvas, base, plugin file; a PDF too): `name` is its vault
+    /// path, extension kept, and the click opens it in its own view
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    path: bool,
+    /// issue #31: a GRAPH row — `{options, local}` off the item, what the click reopens
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph: Option<serde_json::Value>,
+    /// issue #579: a FOLDER row — `name` is the folder's vault path, the click reveals it
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    folder: bool,
 }
 
 /* the ONE parser, and it is TOLERANT by construction: a body that is not
@@ -4501,15 +9597,36 @@ fn bm_node_of(v: &serde_json::Value) -> BmNode {
     match obj.get("type").and_then(|t| t.as_str()).unwrap_or("") {
         "file" => {
             // Obsidian's `path` is our name + ".md" (recon §6); any other path
-            // (canvas, pdf, bare) is not expressible as an R9.4 name -> opaque
-            let name = match obj
-                .get("path")
-                .and_then(|p| p.as_str())
-                .and_then(|p| p.strip_suffix(".md"))
-                .filter(|n| !n.is_empty())
-            {
-                Some(n) => n.to_string(),
-                None => return BmNode::Opaque(v.clone()),
+            // (canvas, bare) is not expressible as an R9.4 name -> opaque; a
+            // `.pdf` path is a Pdf node (issue #44)
+            let path = obj.get("path").and_then(|p| p.as_str()).unwrap_or("");
+            let name = path.strip_suffix(".md").filter(|n| !n.is_empty());
+            if name.is_none() && !bm_is_file_path(path) {
+                return BmNode::Opaque(v.clone());
+            }
+            let title = obj.get("title").and_then(|t| t.as_str()).map(str::to_string);
+            let keys = obj
+                .iter()
+                .filter(|(k, _)| {
+                    !(k.as_str() == "type"
+                        || k.as_str() == "path"
+                        || (k.as_str() == "ctime" && ctime.is_some())
+                        || (k.as_str() == "title" && title.is_some()))
+                })
+                .map(|(k, val)| (k.clone(), val.clone()))
+                .collect();
+            let x = BmExtra { ctime, keys };
+            match name {
+                Some(n) => BmNode::File { name: n.to_string(), title, x },
+                None => BmNode::Path { path: path.to_string(), title, x },
+            }
+        }
+        "folder" => {
+            // issue #579: a folder path we can address (safe_rel: no "..", no dot component, not
+            // absolute) is a Folder node; anything else is carried verbatim, never painted
+            let path = match obj.get("path").and_then(|p| p.as_str()) {
+                Some(p) if bm_is_folder_path(p) => p.to_string(),
+                _ => return BmNode::Opaque(v.clone()),
             };
             let title = obj.get("title").and_then(|t| t.as_str()).map(str::to_string);
             let keys = obj
@@ -4522,7 +9639,7 @@ fn bm_node_of(v: &serde_json::Value) -> BmNode {
                 })
                 .map(|(k, val)| (k.clone(), val.clone()))
                 .collect();
-            BmNode::File { name, title, x: BmExtra { ctime, keys } }
+            BmNode::Folder { path, title, x: BmExtra { ctime, keys } }
         }
         "group" => {
             // a group whose title is not a string or whose items is not an
@@ -4547,12 +9664,60 @@ fn bm_node_of(v: &serde_json::Value) -> BmNode {
                 .collect();
             BmNode::Group { title, items, x: BmExtra { ctime, keys } }
         }
+        "graph" => {
+            // a non-string title or a non-object options/local is not ours to reshape
+            let title = match obj.get("title") {
+                None => None,
+                Some(serde_json::Value::String(t)) => Some(t.clone()),
+                Some(_) => return BmNode::Opaque(v.clone()),
+            };
+            if ["options", "local"].iter().any(|k| obj.get(*k).is_some_and(|o| !o.is_object())) {
+                return BmNode::Opaque(v.clone());
+            }
+            let keys = obj
+                .iter()
+                .filter(|(k, _)| {
+                    !(k.as_str() == "type" || k.as_str() == "title" || (k.as_str() == "ctime" && ctime.is_some()))
+                })
+                .map(|(k, val)| (k.clone(), val.clone()))
+                .collect();
+            BmNode::Graph { title, x: BmExtra { ctime, keys } }
+        }
         _ => BmNode::Opaque(v.clone()),
     }
 }
 
+/// issue #31: a file path stock bookmarks as `{"type":"file","path"}` that is not a note:
+/// a basename with a stem and an extension (`Board.canvas`, `Notes.base`, `a/Paper.pdf`).
+/// A bare `.pdf` or an extensionless path stays opaque, as before.
+fn bm_is_file_path(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    matches!(base.rfind('.'), Some(i) if i > 0 && i + 1 < base.len()) && !path.ends_with(".md")
+}
+
+/// issue #579: a folder bookmark's path — vault-relative, every component a plain non-dot name
+/// (the same rule safe_rel enforces for every vault write), no trailing slash
+fn bm_is_folder_path(path: &str) -> bool {
+    !path.ends_with('/') && !path.contains('\\') && safe_rel(path).is_some()
+}
+
+/// issue #31: the default label stock gives a graph bookmark (recon-bmactive Q4, s1-bookmarks.json)
+const BM_GRAPH_TITLE: &str = "Untitled Graph";
+
+/// the graph item's `options` + `local` as the pane needs them to reopen it, plus the item's own
+/// `ctime` + `title` as read (null when absent): issue #118's write-back key (bm_graph_patch)
+fn bm_graph_spec(title: Option<&str>, x: &BmExtra) -> serde_json::Value {
+    let get = |k: &str| x.keys.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
+    serde_json::json!({
+        "options": get("options").unwrap_or_else(|| serde_json::json!({})),
+        "local": get("local").unwrap_or(serde_json::Value::Null),
+        "ctime": x.ctime.clone(),
+        "title": title,
+    })
+}
+
 fn read_bm_tree(root: &Path) -> Vec<BmNode> {
-    match fs::read_to_string(root.join(BM_FILE)) {
+    match vaultfs::read_string(root, Path::new(BM_FILE), vaultfs::CFG_MAX) {
         // Obsidian's file exists: it is THE store, and every dotfile is ignored
         Ok(body) => parse_bm_tree(&body),
         // no Obsidian file yet: a vault that only ever saw v0.12..v0.15 bookmarks
@@ -4562,7 +9727,8 @@ fn read_bm_tree(root: &Path) -> Vec<BmNode> {
         // Nothing is written to .obsidian/ here — the first bookmark EDIT
         // writes Obsidian's file, and from then on Obsidian's file wins.
         Err(_) => migrate::vault_bookmarks(root)
-            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|p| vaultfs::rel_of(root, &p).ok())
+            .and_then(|r| vaultfs::read_string(root, &r, vaultfs::CFG_MAX).ok())
             .map(|b| parse_legacy_bm(&b))
             .unwrap_or_default(),
     }
@@ -4623,13 +9789,49 @@ fn bm_value_of(n: &BmNode) -> serde_json::Value {
     use serde_json::{Map, Value};
     match n {
         BmNode::Opaque(v) => v.clone(),
-        BmNode::File { name, title, x } => {
+        BmNode::File { title, x, .. } | BmNode::Path { title, x, .. } => {
+            let path = match n {
+                BmNode::File { name, .. } => format!("{name}.md"),
+                BmNode::Path { path, .. } => path.clone(),
+                _ => unreachable!(),
+            };
             let mut m = Map::new();
             m.insert("type".into(), Value::String("file".into()));
             if let Some(c) = &x.ctime {
                 m.insert("ctime".into(), Value::Number(c.clone()));
             }
-            m.insert("path".into(), Value::String(format!("{name}.md")));
+            m.insert("path".into(), Value::String(path));
+            if let Some(t) = title {
+                m.insert("title".into(), Value::String(t.clone()));
+            }
+            for (k, v) in &x.keys {
+                m.insert(k.clone(), v.clone());
+            }
+            Value::Object(m)
+        }
+        BmNode::Folder { path, title, x } => {
+            // stock's key order: type, ctime, path, title, then ours/unknown keys as read
+            let mut m = Map::new();
+            m.insert("type".into(), Value::String("folder".into()));
+            if let Some(c) = &x.ctime {
+                m.insert("ctime".into(), Value::Number(c.clone()));
+            }
+            m.insert("path".into(), Value::String(path.clone()));
+            if let Some(t) = title {
+                m.insert("title".into(), Value::String(t.clone()));
+            }
+            for (k, v) in &x.keys {
+                m.insert(k.clone(), v.clone());
+            }
+            Value::Object(m)
+        }
+        BmNode::Graph { title, x } => {
+            // stock's key order: type, ctime, title, options (s1-bookmarks.json), then ours/unknown keys as read
+            let mut m = Map::new();
+            m.insert("type".into(), Value::String("graph".into()));
+            if let Some(c) = &x.ctime {
+                m.insert("ctime".into(), Value::Number(c.clone()));
+            }
             if let Some(t) = title {
                 m.insert("title".into(), Value::String(t.clone()));
             }
@@ -4670,7 +9872,7 @@ fn bm_emit(tree: &[BmNode], top: &[(String, serde_json::Value)]) -> String {
 /// write preserves them. Obsidian DROPS these (recon §5); we keep them — the
 /// strictly more conservative choice — re-emitted after `items`.
 fn bm_top_extra(root: &Path) -> Vec<(String, serde_json::Value)> {
-    let body = fs::read_to_string(root.join(BM_FILE)).unwrap_or_default();
+    let body = vcfg_read(root, BM_FILE).unwrap_or_default();
     match serde_json::from_str::<serde_json::Value>(&body) {
         Ok(serde_json::Value::Object(o)) => o.into_iter().filter(|(k, _)| k != "items").collect(),
         _ => Vec::new(),
@@ -4691,7 +9893,7 @@ fn bm_names(nodes: &[BmNode], out: &mut Vec<String>) {
         match n {
             BmNode::File { name, .. } => out.push(name.clone()),
             BmNode::Group { items, .. } => bm_names(items, out),
-            BmNode::Opaque(_) => {} // not a name — carried, not listed
+            BmNode::Opaque(_) | BmNode::Path { .. } | BmNode::Graph { .. } | BmNode::Folder { .. } => {} // not a name — carried, not listed
         }
     }
 }
@@ -4716,16 +9918,40 @@ fn bm_rows_in(nodes: &[BmNode], depth: usize, out: &mut Vec<BmRow>) {
         match n {
             BmNode::File { name, title, .. } => {
                 // R4X.17 (recon-bmcompat §5, 30-afterinject.png): title when
-                // typed, else basename minus ".md" — never the full path
+                // typed, else basename minus ".md" — never the full path.
+                // issue #101: an empty title (stock writes `"title": ""`) is no title
                 let label = title
                     .clone()
+                    .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| name.rsplit('/').next().unwrap_or(name).to_string());
-                out.push(BmRow { kind: "f".into(), depth, name: name.clone(), label, ctime: None });
+                out.push(BmRow { kind: "f".into(), depth, name: name.clone(), label, ..Default::default() });
+            }
+            BmNode::Path { path, title, .. } => {
+                // issue #44: `name` is the vault path the click opens in the PDF view
+                // PR #57 review: stock writes `"title": ""` (STOCK.md) — an empty title paints the basename
+                let label = title
+                    .clone()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_string());
+                out.push(BmRow { kind: "f".into(), depth, name: path.clone(), label, pdf: is_pdf_target(path), path: true, ..Default::default() });
+            }
+            BmNode::Folder { path, title, .. } => {
+                // issue #579: title when typed, else the folder's own name
+                let label = title
+                    .clone()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_string());
+                out.push(BmRow { kind: "f".into(), depth, name: path.clone(), label, folder: true, ..Default::default() });
             }
             BmNode::Group { title, items, x } => {
                 let ctime = x.ctime.as_ref().map(|c| c.to_string());
-                out.push(BmRow { kind: "g".into(), depth, name: title.clone(), label: title.clone(), ctime });
+                out.push(BmRow { kind: "g".into(), depth, name: title.clone(), label: title.clone(), ctime, ..Default::default() });
                 bm_rows_in(items, depth + 1, out);
+            }
+            BmNode::Graph { title, x } => {
+                // issue #31: stock paints the title; "Untitled Graph" is stock's default (D1)
+                let label = title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| BM_GRAPH_TITLE.to_string());
+                out.push(BmRow { kind: "f".into(), depth, name: label.clone(), label, graph: Some(bm_graph_spec(title.as_deref(), x)), ..Default::default() });
             }
             BmNode::Opaque(_) => {} // preserved on disk, never painted
         }
@@ -4837,6 +10063,29 @@ fn bm_group_rename_in(tree: &mut Vec<BmNode>, ix: usize, title: &str) -> Result<
             Ok(())
         }
         _ => Err("that row is not a group".to_string()),
+    }
+}
+
+
+/* issue #101 — a FILE bookmark's "Rename" (stock 1.13.7, docs/recon-bmmenu 06..08):
+   it edits the bookmark's DISPLAY TITLE in bookmarks.json — the file on disk and
+   every tab on it are untouched. Addressed by ROW INDEX, like the group verbs.
+   An empty (or all-blank) title CLEARS the key, so the row paints the basename
+   again (R4X.17) instead of an empty label. A group row is bm_group_rename's. */
+fn bm_title_in(tree: &mut Vec<BmNode>, ix: usize, title: &str) -> Result<(), String> {
+    let p = bm_path_of(tree, ix).ok_or("no such row")?;
+    let t = title.trim();
+    let new = if t.is_empty() { None } else { Some(t.to_string()) };
+    match bm_at_mut(tree, &p) {
+        Some(BmNode::File { title: tt, .. })
+        | Some(BmNode::Path { title: tt, .. })
+        | Some(BmNode::Folder { title: tt, .. })
+        | Some(BmNode::Graph { title: tt, .. }) => {
+            *tt = new;
+            Ok(())
+        }
+        Some(BmNode::Group { .. }) => Err("that row is a group (bm_group_rename)".to_string()),
+        _ => Err("that row has no title".to_string()),
     }
 }
 
@@ -5047,6 +10296,215 @@ fn bm_add_at_in(tree: &mut Vec<BmNode>, parent: Option<usize>, pos: usize, name:
     Ok(())
 }
 
+/* issue #31 — a VIEW bookmark: the item the UI built for a tab ({"type":"graph","options",
+   "local"?} for a graph, {"type":"file","path"} for a canvas / plugin file / note) as ONE
+   node, through the one parser so it is exactly what a read of the same bytes gives. Keys
+   come out in stock's order (type, ctime, title, then the rest as sent); the ctime is
+   minted here. A graph always carries a title (stock D1: "Untitled Graph" when none typed);
+   anything the model would carry as Opaque is refused — the pane could not paint it. */
+/// #250 (audit F-3 B): a graph bookmark's `options` / `local` keep only the
+/// graph option keys (graph.json's own: GRAPH_NUM_KEYS, GRAPH_BOOL_KEYS,
+/// scale, search, colorGroups; plus the local graph's depth / link toggles,
+/// and the local graph's `file`). The UI builds `options` from the whole
+/// graph_settings() object, so without this any foreign key in graph.json
+/// would be copied into bookmarks.json, a file that leaves with the next sync.
+const BM_GRAPH_LOCAL_KEYS: [&str; 4] = ["localJumps", "localBacklinks", "localForelinks", "localInterlinks"];
+fn bm_graph_keep(k: &str, v: &serde_json::Value) -> serde_json::Value {
+    let known = |x: &str| {
+        GRAPH_NUM_KEYS.contains(&x) || GRAPH_BOOL_KEYS.contains(&x) || BM_GRAPH_LOCAL_KEYS.contains(&x) || matches!(x, "scale" | "search" | "colorGroups")
+    };
+    let keep = |o: &serde_json::Map<String, serde_json::Value>, file: bool| {
+        serde_json::Value::Object(o.iter().filter(|(x, _)| known(x) || (file && *x == "file")).map(|(x, y)| (x.clone(), y.clone())).collect())
+    };
+    match (k, v) {
+        ("options", serde_json::Value::Object(o)) => keep(o, false),
+        ("local", serde_json::Value::Object(o)) => keep(o, true),
+        _ => v.clone(),
+    }
+}
+
+fn bm_view_node(item: &serde_json::Value, title: Option<&str>) -> Result<BmNode, String> {
+    use serde_json::{Map, Value};
+    let o = item.as_object().ok_or("a bookmark item is an object")?;
+    let ty = o.get("type").and_then(Value::as_str).unwrap_or("");
+    if ty != "graph" && ty != "file" {
+        return Err(format!("cannot bookmark a {ty:?} item"));
+    }
+    let mut m = Map::new();
+    m.insert("type".into(), Value::String(ty.into()));
+    if let Some(c) = BmExtra::now().ctime {
+        m.insert("ctime".into(), Value::Number(c));
+    }
+    let typed = title.filter(|t| !t.is_empty()).map(str::to_string);
+    let t = typed.or_else(|| o.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string));
+    match (ty, t) {
+        ("graph", t) => {
+            m.insert("title".into(), Value::String(t.unwrap_or_else(|| BM_GRAPH_TITLE.to_string())));
+        }
+        (_, Some(t)) => {
+            m.insert("title".into(), Value::String(t));
+        }
+        _ => {}
+    }
+    for (k, v) in o {
+        if !matches!(k.as_str(), "type" | "ctime" | "title") {
+            m.insert(k.clone(), if ty == "graph" { bm_graph_keep(k, v) } else { v.clone() });
+        }
+    }
+    let n = bm_node_of(&Value::Object(m));
+    if matches!(n, BmNode::Opaque(_) | BmNode::Group { .. }) {
+        return Err("this item cannot be shown in the bookmarks pane".to_string());
+    }
+    Ok(n)
+}
+
+/// the vault path a node's file item names (a note -> name + ".md"), for the drag's dup refusal
+fn bm_node_path(n: &BmNode) -> Option<String> {
+    match n {
+        BmNode::File { name, .. } => Some(format!("{name}.md")),
+        BmNode::Path { path, .. } => Some(path.clone()),
+        // issue #579: a folder keys with a trailing "/" so it never equals a file of the same name
+        BmNode::Folder { path, .. } => Some(format!("{path}/")),
+        _ => None,
+    }
+}
+fn bm_has_path(nodes: &[BmNode], p: &str) -> bool {
+    nodes.iter().any(|n| match n {
+        BmNode::Group { items, .. } => bm_has_path(items, p),
+        _ => bm_node_path(n).as_deref() == Some(p),
+    })
+}
+
+/* issue #31: the Add bookmark modal's Save for a view (bm_add_in's placement: the end of
+   the top level, or the LAST child of group row `into`). */
+fn bm_add_view_in(tree: &mut Vec<BmNode>, into: Option<usize>, item: &serde_json::Value, title: Option<&str>) -> Result<(), String> {
+    let node = bm_view_node(item, title)?;
+    match into {
+        None => {
+            tree.push(node);
+            Ok(())
+        }
+        Some(ix) => {
+            let p = bm_path_of(tree, ix).ok_or("no such group")?;
+            match bm_at_mut(tree, &p) {
+                Some(BmNode::Group { items, .. }) => {
+                    items.push(node);
+                    Ok(())
+                }
+                _ => Err("target row is not a group".to_string()),
+            }
+        }
+    }
+}
+
+/* issue #31: a VIEW tab dropped on the pane (bm_add_at_in's slot vocabulary). A file item
+   already bookmarked anywhere is refused like a note (the drag means "remember this tab");
+   a graph item never is — two graph bookmarks with different settings are two views. */
+fn bm_add_view_at_in(tree: &mut Vec<BmNode>, parent: Option<usize>, pos: usize, item: &serde_json::Value) -> Result<(), String> {
+    let node = bm_view_node(item, None)?;
+    if let Some(p) = bm_node_path(&node) {
+        if bm_has_path(tree, &p) {
+            return Err("already bookmarked".to_string());
+        }
+    }
+    let items: &mut Vec<BmNode> = match parent {
+        None => tree,
+        Some(g) => {
+            let p = bm_path_of(tree, g).ok_or("no such group")?;
+            match bm_at_mut(tree, &p) {
+                Some(BmNode::Group { items, .. }) => items,
+                _ => return Err("target row is not a group".to_string()),
+            }
+        }
+    };
+    let raw = bm_raw_slot(items, pos);
+    items.insert(raw, node);
+    Ok(())
+}
+
+/* issue #118 (operator ruling 2026-11-15): a graph tab OPENED FROM a graph bookmark writes its
+   parameter edits back to THAT item. The item is addressed by what the row carried when it
+   was clicked — ctime + title + global/local — never by row index (a drag moves it, the
+   index shifts; the item is still the same one). Exactly one match or nothing: a deleted,
+   renamed or re-created bookmark refuses, and the UI stops writing back (never re-creates).
+   `opts` merges into `options`, `lopts` (only stock's four local keys) into `local`, each key
+   overwritten in place; every other key, the title and the position are kept. */
+const BM_LG_KEYS: [&str; 4] = ["localJumps", "localBacklinks", "localForelinks", "localInterlinks"];
+fn bm_graph_find(nodes: &[BmNode], ctime: Option<&serde_json::Number>, title: Option<&str>, local: bool, at: &mut Vec<usize>, hits: &mut Vec<Vec<usize>>) {
+    for (i, n) in nodes.iter().enumerate() {
+        at.push(i);
+        match n {
+            BmNode::Group { items, .. } => bm_graph_find(items, ctime, title, local, at, hits),
+            BmNode::Graph { title: t, x } => {
+                let is_local = x.keys.iter().any(|(k, v)| k == "local" && v.is_object());
+                if x.ctime.as_ref() == ctime && t.as_deref() == title && is_local == local {
+                    hits.push(at.clone());
+                }
+            }
+            _ => {}
+        }
+        at.pop();
+    }
+}
+fn bm_merge_key(x: &mut BmExtra, key: &str, patch: &serde_json::Map<String, serde_json::Value>) {
+    if patch.is_empty() {
+        return;
+    }
+    match x.keys.iter_mut().find(|(k, _)| k == key) {
+        Some((_, serde_json::Value::Object(m))) => {
+            for (k, v) in patch {
+                m.insert(k.clone(), v.clone()); // preserve_order: an existing key keeps its slot
+            }
+        }
+        Some((_, v)) => *v = serde_json::Value::Object(patch.clone()),
+        None => x.keys.push((key.to_string(), serde_json::Value::Object(patch.clone()))),
+    }
+}
+fn bm_graph_patch_in(
+    tree: &mut Vec<BmNode>,
+    ctime: Option<&serde_json::Number>,
+    title: Option<&str>,
+    local: bool,
+    opts: &serde_json::Map<String, serde_json::Value>,
+    lopts: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    if let Some(k) = lopts.keys().find(|k| !BM_LG_KEYS.contains(&k.as_str())) {
+        return Err(format!("not a local graph key: {k:?}"));
+    }
+    if let Some(k) = opts.keys().find(|k| BM_LG_KEYS.contains(&k.as_str())) {
+        return Err(format!("{k:?} belongs in local"));
+    }
+    if !local && !lopts.is_empty() {
+        return Err("a global graph bookmark has no local keys".to_string());
+    }
+    let mut hits = Vec::new();
+    bm_graph_find(tree, ctime, title, local, &mut Vec::new(), &mut hits);
+    if hits.len() != 1 {
+        return Err("the graph bookmark is gone".to_string());
+    }
+    match bm_at_mut(tree, &hits[0]) {
+        Some(BmNode::Graph { x, .. }) => {
+            bm_merge_key(x, "options", opts);
+            bm_merge_key(x, "local", lopts);
+            Ok(())
+        }
+        _ => Err("the graph bookmark is gone".to_string()),
+    }
+}
+
+/* issue #31: the canvas / plugin-file toggle (tab menu, explorer menu): OFF drops the first
+   node with that path at any depth, ON appends a Path node at the top level. */
+fn bm_toggle_path_in(tree: &mut Vec<BmNode>, path: &str) -> Result<(), String> {
+    if bm_drop_first_path(tree, path) {
+        return Ok(());
+    }
+    if !bm_is_file_path(path) {
+        return Err("not a file path".to_string());
+    }
+    tree.push(BmNode::Path { path: path.to_string(), title: None, x: BmExtra::now() });
+    Ok(())
+}
+
 /* R9.8 — a bookmark IS a vault-relative name, so the note that changes its
    name takes its bookmark with it. Called from move_note_in and nowhere else:
    that is the one function that knows both ends, and it is the function BOTH
@@ -5094,7 +10552,7 @@ fn rename_bookmark_in(root: &Path, old: &str, new: &str) {
    is the stale-bookmark collapse R9.8 already required. Returns whether the
    old name was found at all, because "not bookmarked" means NO write. */
 fn bm_rename_walk(tree: &mut Vec<BmNode>, old: &str, new: &str) -> bool {
-    fn walk(nodes: &mut Vec<BmNode>, old: &str, new: &str, done: &mut bool) {
+    fn walk(nodes: &mut Vec<BmNode>, old: &str, new: &str, done: &mut bool, moved: &mut bool) {
         let mut i = 0;
         while i < nodes.len() {
             let mut drop = false;
@@ -5107,8 +10565,19 @@ fn bm_rename_walk(tree: &mut Vec<BmNode>, old: &str, new: &str) -> bool {
                         drop = true;
                     }
                 }
-                BmNode::Group { items, .. } => walk(items, old, new, done),
-                BmNode::Opaque(_) => {} // not a name; never followed, never dropped
+                BmNode::Group { items, .. } => walk(items, old, new, done, moved),
+                // issue #31 (D2): a local-graph bookmark follows its renamed CENTRE note; every one
+                // of them does (stock keeps no second rule), and none is ever dropped
+                BmNode::Graph { x, .. } => {
+                    let (o, n) = (format!("{old}.md"), format!("{new}.md"));
+                    for (k, v) in x.keys.iter_mut() {
+                        if k == "local" && v.get("file").and_then(|f| f.as_str()) == Some(o.as_str()) {
+                            v["file"] = serde_json::Value::String(n.clone());
+                            *moved = true;
+                        }
+                    }
+                }
+                BmNode::Opaque(_) | BmNode::Path { .. } | BmNode::Folder { .. } => {} // not a name; never followed, never dropped
             }
             if drop {
                 nodes.remove(i);
@@ -5117,9 +10586,36 @@ fn bm_rename_walk(tree: &mut Vec<BmNode>, old: &str, new: &str) -> bool {
             }
         }
     }
-    let mut done = false;
-    walk(tree, old, new, &mut done);
-    done
+    let (mut done, mut moved) = (false, false);
+    walk(tree, old, new, &mut done, &mut moved);
+    done || moved
+}
+
+/* issue #31 — a non-note FILE that changes its path (a canvas renamed or moved through
+   canvas_io) takes its bookmarks with it, IN PLACE, every match at any depth: stock
+   follows the rename (FINDINGS rename). No match = no write, as rename_bookmark_in. */
+fn bm_rename_path_walk(nodes: &mut [BmNode], old: &str, new: &str) -> bool {
+    let mut hit = false;
+    for n in nodes.iter_mut() {
+        match n {
+            BmNode::Path { path, .. } if path == old => {
+                *path = new.to_string();
+                hit = true;
+            }
+            BmNode::Group { items, .. } => hit |= bm_rename_path_walk(items, old, new),
+            _ => {}
+        }
+    }
+    hit
+}
+fn rename_bookmark_path_in(root: &Path, old: &str, new: &str) {
+    if old == new || !root.join(BM_FILE).is_file() {
+        return;
+    }
+    let mut tree = read_bm_tree(root);
+    if bm_rename_path_walk(&mut tree, old, new) {
+        let _ = write_bm_tree(root, &tree); // best-effort: the file is already moved (R9.8 rationale)
+    }
 }
 
 /* toggle_bookmark keeps its by-NAME signature (R9.4/R20.4): toggling ON
@@ -5127,9 +10623,98 @@ fn bm_rename_walk(tree: &mut Vec<BmNode>, old: &str, new: &str) -> bool {
    WHATEVER DEPTH IT SITS — a bookmark inside a group is un-bookmarked from
    inside that group, and the group stays. */
 fn bm_toggle_in(tree: &mut Vec<BmNode>, name: &str) {
-    if !bm_drop_first_name(tree, name) {
+    // issue #44 (PR #57 review): a PDF row's "Remove" toggles its vault PATH. A note bookmark of
+    // that name still wins (unchanged behaviour); only when there is none is a Pdf node with that
+    // exact path dropped — never appended as a bogus "x.pdf.md" note bookmark.
+    if !bm_drop_first_name(tree, name) && !(is_pdf_target(name) && bm_drop_first_path(tree, name)) {
         tree.push(BmNode::file(name));
     }
+}
+
+/* issue #579: the explorer's folder "Bookmark" / "Remove bookmark". OFF drops the first Folder node
+   with that path at any depth; ON appends one at the top level. The path must be an addressable
+   vault folder path (bm_is_folder_path) — nothing outside the vault, no dot folder. */
+fn bm_toggle_folder_in(tree: &mut Vec<BmNode>, path: &str) -> Result<(), String> {
+    fn drop(nodes: &mut Vec<BmNode>, path: &str) -> bool {
+        for i in 0..nodes.len() {
+            if matches!(&nodes[i], BmNode::Folder { path: p, .. } if p == path) {
+                nodes.remove(i);
+                return true;
+            }
+            if let BmNode::Group { items, .. } = &mut nodes[i] {
+                if drop(items, path) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    if drop(tree, path) {
+        return Ok(());
+    }
+    if !bm_is_folder_path(path) {
+        return Err("not a vault folder path".to_string());
+    }
+    tree.push(BmNode::Folder { path: path.to_string(), title: None, x: BmExtra::now() });
+    Ok(())
+}
+
+/* issue #579: a folder that moved from `old` to `new` takes its folder bookmarks along — the
+   folder itself and every bookmarked folder below it — IN PLACE (position and group kept), like
+   rename_bookmark_path_in does for a file. The notes/files inside follow through their own move
+   commands (move_note / move_file / canvas_io), one by one. Returns whether anything changed. */
+fn bm_folder_moved_walk(nodes: &mut [BmNode], old: &str, new: &str) -> bool {
+    let mut hit = false;
+    let pre = format!("{old}/");
+    for n in nodes.iter_mut() {
+        match n {
+            BmNode::Folder { path, .. } if path == old => {
+                *path = new.to_string();
+                hit = true;
+            }
+            BmNode::Folder { path, .. } if path.starts_with(&pre) => {
+                *path = format!("{new}/{}", &path[pre.len()..]);
+                hit = true;
+            }
+            BmNode::Group { items, .. } => hit |= bm_folder_moved_walk(items, old, new),
+            _ => {}
+        }
+    }
+    hit
+}
+
+#[tauri::command]
+fn bm_folder_moved(v: State<Vault>, old: String, new: String) -> Result<bool, String> {
+    span_timed!("bm_folder_moved", {
+        let root = cur_vault(&v).ok_or("no vault open")?;
+        if !bm_is_folder_path(&old) || !bm_is_folder_path(&new) {
+            return Err("not a vault folder path".to_string());
+        }
+        if old == new || !root.join(BM_FILE).is_file() {
+            return Ok(false);
+        }
+        let mut tree = read_bm_tree(&root);
+        if !bm_folder_moved_walk(&mut tree, &old, &new) {
+            return Ok(false); // nothing bookmarked under it: no write
+        }
+        write_bm_tree(&root, &tree)?;
+        Ok(true)
+    })
+}
+
+fn bm_drop_first_path(nodes: &mut Vec<BmNode>, path: &str) -> bool {
+    for i in 0..nodes.len() {
+        if matches!(&nodes[i], BmNode::Path { path: p, .. } if p == path) {
+            nodes.remove(i);
+            return true;
+        }
+        if let BmNode::Group { items, .. } = &mut nodes[i] {
+            if bm_drop_first_path(items, path) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn bm_drop_first_name(nodes: &mut Vec<BmNode>, name: &str) -> bool {
@@ -5159,11 +10744,25 @@ fn bookmark_rows(v: State<Vault>) -> Vec<BmRow> {
 }
 
 #[tauri::command]
-fn toggle_bookmark(v: State<Vault>, name: String) -> Result<Vec<String>, String> {
+fn toggle_bookmark(v: State<Vault>, name: String, pdf: Option<bool>, path: Option<bool>, folder: Option<bool>) -> Result<Vec<String>, String> {
     span_timed!("toggle_bookmark", {
         let root = cur_vault(&v).ok_or("no vault open")?;
         let mut tree = read_bm_tree(&root);
-        bm_toggle_in(&mut tree, &name);
+        // issue #44 (PR #57 review, qodo High on 340c2fb): a PDF row's Remove says so explicitly
+        // (`pdf: true`) and drops ONLY the Pdf node with that path — a note bookmark of the same
+        // logical name (note "x.pdf.md" = File{name:"x.pdf"}) is never touched. Every other caller
+        // omits the flag and keeps the by-NAME toggle unchanged.
+        if folder == Some(true) {
+            // issue #579: a folder toggles by its vault folder path (Folder node)
+            bm_toggle_folder_in(&mut tree, &name)?;
+        } else if path == Some(true) {
+            // issue #31: a canvas / plugin file toggles by its vault PATH (Path node, never a note name)
+            bm_toggle_path_in(&mut tree, &name)?;
+        } else if pdf == Some(true) {
+            bm_drop_first_path(&mut tree, &name);
+        } else {
+            bm_toggle_in(&mut tree, &name);
+        }
         write_bm_tree(&root, &tree)?;
         let mut out = Vec::new();
         bm_names(&tree, &mut out);
@@ -5191,6 +10790,12 @@ fn bm_group_new(v: State<Vault>, parent: Option<usize>) -> Result<Vec<BmRow>, St
 #[tauri::command]
 fn bm_group_rename(v: State<Vault>, ix: usize, title: String) -> Result<Vec<BmRow>, String> {
     span_timed!("bm_group_rename", bm_apply(&v, |t| bm_group_rename_in(t, ix, &title)))
+}
+
+/* issue #101: the FILE row's Rename — the bookmark title, never the file (bm_title_in). */
+#[tauri::command]
+fn bm_title(v: State<Vault>, ix: usize, title: String) -> Result<Vec<BmRow>, String> {
+    span_timed!("bm_title", bm_apply(&v, |t| bm_title_in(t, ix, &title)))
 }
 
 #[tauri::command]
@@ -5224,6 +10829,47 @@ fn bm_add_at(v: State<Vault>, parent: Option<usize>, pos: usize, name: String) -
     span_timed!("bm_add_at", bm_apply(&v, |t| bm_add_at_in(t, parent, pos, &name)))
 }
 
+/* issue #31: the Add bookmark modal's Save for a graph / local graph (bm_add_view_in). */
+#[tauri::command]
+fn bm_add_view(v: State<Vault>, into: Option<usize>, item: serde_json::Value, title: Option<String>) -> Result<Vec<BmRow>, String> {
+    span_timed!("bm_add_view", bm_apply(&v, |t| bm_add_view_in(t, into, &item, title.as_deref())))
+}
+
+/* issue #31: a graph / canvas / plugin-view tab dropped on the pane (bm_add_view_at_in). */
+#[tauri::command]
+fn bm_add_view_at(v: State<Vault>, parent: Option<usize>, pos: usize, item: serde_json::Value) -> Result<Vec<BmRow>, String> {
+    span_timed!("bm_add_view_at", bm_apply(&v, |t| bm_add_view_at_in(t, parent, pos, &item)))
+}
+
+/* issue #118: the write-back of a bookmark-opened graph tab's edits (bm_graph_patch_in) */
+#[tauri::command]
+fn bm_graph_patch(
+    v: State<Vault>,
+    ctime: Option<serde_json::Number>,
+    title: Option<String>,
+    lg: bool,
+    opts: serde_json::Map<String, serde_json::Value>,
+    lopts: serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<BmRow>, String> {
+    span_timed!("bm_graph_patch", bm_apply(&v, |t| bm_graph_patch_in(t, ctime.as_ref(), title.as_deref(), lg, &opts, &lopts)))
+}
+
+/* issue #31: the row menu's Remove for a row that has no NAME to toggle (a graph item; a
+   canvas / plugin-file path): THAT row's node leaves, wherever it sits. A group row is refused
+   here (bm_group_delete owns it, with its subtree). */
+fn bm_remove_in(tree: &mut Vec<BmNode>, ix: usize) -> Result<(), String> {
+    let p = bm_path_of(tree, ix).ok_or("no such row")?;
+    if matches!(bm_at(tree, &p), Some(BmNode::Group { .. })) {
+        return Err("a group row is deleted with Delete".to_string());
+    }
+    bm_take(tree, &p).map(|_| ()).ok_or_else(|| "no such row".to_string())
+}
+
+#[tauri::command]
+fn bm_remove(v: State<Vault>, ix: usize) -> Result<Vec<BmRow>, String> {
+    span_timed!("bm_remove", bm_apply(&v, |t| bm_remove_in(t, ix)))
+}
+
 /* R11 watcher thread: every TICK_MS walk the vault (stat only), diff against
    the last snapshot, reconcile candidates with the Index under its lock
    (src/watcher.rs), emit `vault-changed` when anything external happened.
@@ -5238,7 +10884,20 @@ fn spawn_watcher(app: tauri::AppHandle) {
             std::thread::sleep(std::time::Duration::from_millis(watcher::TICK_MS));
             let change = watch_tick(&app.state::<Vault>(), &mut prev);
             if !change.is_empty() {
-                let _ = app.emit("vault-changed", &change);
+                if census::on() {
+                    // harness probe (baseslive): what each tick told the UI, one line per emit
+                    let f = &change.files;
+                    eprintln!(
+                        "[watch] vault-changed +{} -{} ~{} >{} files +{} -{} ~{} >{} first={:?}",
+                        change.added.len(), change.removed.len(), change.modified.len(), change.renamed.len(),
+                        f.added.len(), f.removed.len(), f.modified.len(), f.renamed.len(),
+                        change.added.first().or(change.removed.first()).or(f.added.first())
+                    );
+                }
+                let r = app.emit("vault-changed", &change);
+                if r.is_err() {
+                    eprintln!("[watch] vault-changed emit failed: {r:?}");
+                }
             }
         }
     });
@@ -5256,7 +10915,15 @@ fn watch_tick(v: &Vault, prev: &mut Option<(PathBuf, watcher::Snapshot)>) -> wat
             *prev = Some((root.clone(), s)); // bind's pre-index walk, not this tick's
         }
     }
+    // pf-index (#474): no vault event since the last walk -> no walk (watcher.rs, THE WALK GATE).
+    // The gate is asked on every tick: it watches before its first walk and drains its queue.
+    if !watcher::gate_wants_walk(&root) && matches!(&*prev, Some((r, _)) if *r == root) {
+        FILEHIST.ensure_open(&root, &hist_locate);
+        FILEHIST.tick(&root);
+        return watcher::Change::default();
+    }
     let mut cur = watcher::snapshot(&root);
+    let mut hist_oversized: Vec<String> = Vec::new(); // FR-STORE-33, see watcher::healed_changed
     let change = match &*prev {
         Some((r, s)) if *r == root => {
             let mut d = watcher::diff(s, &cur);
@@ -5275,6 +10942,7 @@ fn watch_tick(v: &Vault, prev: &mut Option<(PathBuf, watcher::Snapshot)>) -> wat
                 let mut c2 = watcher::snapshot(&root);
                 let mut d2 = watcher::diff(s, &c2);
                 let healed = watcher::heal_short_walk(&root, s, &mut c2, &mut d2);
+                hist_oversized = watcher::healed_changed(s, &c2, &healed);
                 if d2.removed.len() < claimed {
                     eprintln!(
                         "[tabclose] SHORT WALK REJECTED claimed={claimed} confirmed={} restat_healed={:?} kept={:?}",
@@ -5290,8 +10958,13 @@ fn watch_tick(v: &Vault, prev: &mut Option<(PathBuf, watcher::Snapshot)>) -> wat
                 watcher::Change::default()
             } else {
                 vault_hook("watch_tick:pre_lock");
+                let feed = agent_feed_on(); // decided before the index lock: it takes no lock under it
                 let mut ix = v.index.lock().unwrap();
-                span_timed!("watcher_reconcile", watcher::reconcile(&root, &d, &mut ix))
+                let c = span_timed!("watcher_reconcile", watcher::reconcile_with(&root, &d, &mut ix, feed));
+                // #289 review: an added note whose read failed is retried next tick (no log:
+                // a note that stays unreadable would print on every tick)
+                watcher::forget_unread(&d, &ix, &mut cur);
+                c
             };
             // GHOSTS (media CVR-B-063): our own create that an outside delete
             // removed before any walk listed it is in no Diff; ask the Index.
@@ -5307,8 +10980,54 @@ fn watch_tick(v: &Vault, prev: &mut Option<(PathBuf, watcher::Snapshot)>) -> wat
         }
         _ => watcher::Change::default(),
     };
+    // Bases P2 (§4.5): .base files and every other non-note file, stat only,
+    // on the same walk ticks (the gate fires for any non-dot name)
+    let mut change = change;
+    change.files = span_timed!("watcher_others", watcher::others_tick(&root));
+    // File recovery (stock A8): external edits, then the deferred captures
+    // whose interval has passed. NO index lock held here (lock order).
+    // The store opens with the vault, not with the first note: its load prune
+    // must run even when nothing is opened (FR-STORE-20, FR-TRIG-01 empty tab).
+    FILEHIST.ensure_open(&root, &hist_locate);
+    hist_external(&root, &change);
+    for n in &hist_oversized {
+        if let Some(rel) = note_rel(n) {
+            FILEHIST.external(&root, &hist_locate, &rel);
+        }
+    }
+    FILEHIST.tick(&root);
+    agent_observe(&change);
     *prev = Some((root, cur));
     change
+}
+
+/* agent access provenance feed (mcp-design §11.6 / §11.9): the watcher hands its external
+   note changes, with the index's text from before each one, to the agent runtime while
+   access is on. Called with NO index lock held (the runtime's vault state lock is taken
+   by tool calls that then write through the index). */
+fn agent_feed_on() -> bool {
+    mcp::server::RUNTIME.get().is_some_and(|rt| rt.is_on())
+}
+fn agent_observe(c: &watcher::Change) {
+    if let Some(rt) = mcp::server::RUNTIME.get() {
+        rt.observe(c);
+    }
+}
+
+/* File recovery external-edit capture: what the watcher reports as external
+   (our own writes never reach a Change — reconcile drops them by content).
+   A removal journals an internal tombstone (no visible row, stock A9). */
+fn hist_external(root: &Path, c: &watcher::Change) {
+    for n in c.added.iter().chain(&c.modified).chain(&c.removed) {
+        if let Some(rel) = note_rel(n) {
+            FILEHIST.external(root, &hist_locate, &rel);
+        }
+    }
+    for (o, n) in &c.renamed {
+        if let (Some(a), Some(b)) = (note_rel(o), note_rel(n)) {
+            FILEHIST.renamed(root, &hist_locate, &a, &b);
+        }
+    }
 }
 
 /* ---------- R33 frameless window: the app draws its own frame ----------
@@ -5394,14 +11113,57 @@ struct WinRect {
     h: f64,
     max: bool,
     dec: bool,
+    /// #439: fullscreen / tiled (GDK window state) and "the screen is composited" — the three
+    /// facts besides `max` that decide whether ui/main.js wcApply may round the corners
+    full: bool,
+    tiled: bool,
+    comp: bool,
 }
 
 /// The window's OUTER geometry in logical px, plus the two facts the frame UI
 /// needs: maximised, and decorated (`dec: false` is the whole point of R33 —
 /// it is also the config-level oracle for the WM-less displays, where no
 /// screenshot can tell a decorated window from an undecorated one).
+/// #439: plus fullscreen / tiled / composited (win_state) for the window-corners setting —
+/// carried HERE rather than in a new command (one IPC per resize, the command surface unchanged).
+/// `reshape: true` (ui/main.js wcPaint, only when the corners just turned round live) also
+/// re-creates the window's surface (win_reshape) so the corners' old opaque pixels are dropped.
 #[tauri::command]
-fn win_rect(win: tauri::Window) -> Result<WinRect, String> {
+fn win_rect(win: tauri::Window, reshape: Option<bool>) -> Result<WinRect, String> {
+    if reshape == Some(true) {
+        win_reshape(&win);
+    }
+    let r = win_rect_base(&win)?;
+    let (max, full, tiled, comp) = win_state(&win);
+    Ok(WinRect { max: r.max || max, full, tiled, comp, ..r })
+}
+
+/* #439 window corners: a LIVE square -> round switch (Edgy -> Round, leaving fullscreen /
+   maximized) left the corners opaque until the window's size next changed, while a window that
+   starts Round is transparent there (box run wcbr10: the clip-path is computed, the corner pixels
+   keep the old opaque paint; after a resize they are transparent). The paint target keeps
+   what the square frame drew where the new frame draws nothing; a size change re-creates it.
+   So: grow the window by one pixel and give it back 150 ms later (one WM round trip each; the
+   extra row shows for 150 ms, once per switch). Main thread (GTK); fire and forget. */
+#[cfg(target_os = "linux")]
+fn win_reshape(win: &tauri::Window) {
+    let w2 = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        use gtk::prelude::GtkWindowExt;
+        let Ok(gw) = w2.gtk_window() else { return };
+        let (w, h) = gw.size();
+        if w < 2 || h < 2 {
+            return;
+        }
+        gw.resize(w, h + 1);
+        gdk::glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || gw.resize(w, h));
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn win_reshape(_win: &tauri::Window) {}
+
+fn win_rect_base(win: &tauri::Window) -> Result<WinRect, String> {
     let sf = win.scale_factor().map_err(|e| e.to_string())?;
     let p = win.outer_position().map_err(|e| e.to_string())?.to_logical::<f64>(sf);
     let s = win.outer_size().map_err(|e| e.to_string())?.to_logical::<f64>(sf);
@@ -5412,7 +11174,63 @@ fn win_rect(win: tauri::Window) -> Result<WinRect, String> {
         h: s.height,
         max: win.is_maximized().map_err(|e| e.to_string())?,
         dec: win.is_decorated().map_err(|e| e.to_string())?,
+        full: false,
+        tiled: false,
+        comp: false,
     })
+}
+
+/* #439 window corners: (maximized, fullscreen, tiled, composited) read LIVE off GDK — the window
+   state the WM last told GDK (_NET_WM_STATE / xdg_toplevel states: a WM-side maximise, Super+arrow
+   tiling, a fullscreen request all land here, unlike the app's own wfMax) and
+   gdk_screen_is_composited (a compositing manager owns _NET_WM_CM_S<n>; Wayland: always). GDK is
+   main-thread only: posted like live_rect (inline when already on the main thread), 2 s bound,
+   anything unreadable = all false = square corners (the safe picture). */
+#[cfg(target_os = "linux")]
+fn win_state(win: &tauri::Window) -> (bool, bool, bool, bool) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let w2 = win.clone();
+    if win
+        .run_on_main_thread(move || {
+            let r = (|| {
+                use gdk::glib::prelude::ObjectExt;
+                use gdk::prelude::*;
+                use gtk::prelude::WidgetExt;
+                let gw = w2.gtk_window().ok()?;
+                let comp = gw.screen().is_some_and(|s| s.is_composited());
+                let st = gw
+                    .property::<Option<gdk::Window>>("window")
+                    .map(|g| g.state())
+                    .unwrap_or_else(gdk::WindowState::empty);
+                // GDK_WINDOW_STATE_TILED (1<<8, 3.10) and the per-edge TOP/RIGHT/BOTTOM/LEFT_TILED
+                // (1<<9, 1<<11, 1<<13, 1<<15, 3.22: what GNOME's half-screen tiling sets) by value,
+                // so no gdk-rs version feature is needed for the per-edge names
+                const TILED_ANY: u32 = (1 << 8) | (1 << 9) | (1 << 11) | (1 << 13) | (1 << 15);
+                let tiled = st.bits() & TILED_ANY != 0;
+                Some((
+                    st.contains(gdk::WindowState::MAXIMIZED),
+                    st.contains(gdk::WindowState::FULLSCREEN),
+                    tiled,
+                    comp,
+                ))
+            })();
+            let _ = tx.send(r);
+        })
+        .is_err()
+    {
+        return (false, false, false, false);
+    }
+    let r = rx.recv_timeout(std::time::Duration::from_secs(2)).ok().flatten();
+    let r = r.unwrap_or((false, false, false, false));
+    let full = r.1 || win.is_fullscreen().unwrap_or(false);
+    (r.0, full, r.2, r.3)
+}
+
+/// macOS / Windows round their windows natively: the setting is Linux-only (settings.rs), so the
+/// state is never composited here and ui/main.js never adds html.os-wround
+#[cfg(not(target_os = "linux"))]
+fn win_state(win: &tauri::Window) -> (bool, bool, bool, bool) {
+    (false, win.is_fullscreen().unwrap_or(false), false, false)
 }
 
 /// The rect a switch hands the new window. tao caches the OUTER rect from
@@ -5436,7 +11254,7 @@ fn win_rect(win: tauri::Window) -> Result<WinRect, String> {
 /// the rect is read LIVE from the X server first (live_rect) — by switch time
 /// the frame is long placed — and the caches are only the fallback.
 fn switch_rect(win: &tauri::Window) -> Result<WinRect, String> {
-    let r = win_rect(win.clone())?;
+    let r = win_rect_base(win)?;
     if let Some((x, y, w, h)) = live_rect(win) {
         if spawn::plausible_size(w, h) {
             if (x, y, w, h) != (r.x, r.y, r.w, r.h) {
@@ -5558,6 +11376,12 @@ fn win_gesture(
     // gesture that never happened — an iteration was spent on that ambiguity, with
     // four resizes landing pixel-perfect while the census still showed the previous
     // one. This line is written by the process that actually moves the window.
+    // #444: never resize a maximized / fullscreen window (the page hides its grips then; this is the
+    // native backstop for a press that raced the state change). Its own line, so [win_gesture] stays the
+    // witness of a gesture that WAS applied.
+    if resize_refused(&win, &dir) {
+        return Ok(());
+    }
     eprintln!("[win_gesture] dir={dir} anchor={x},{y},{w}x{h} d={dx},{dy}");
     let (nx, ny, nw, nh) =
         gesture_rect(&dir, (x, y, w, h), dx, dy).ok_or_else(|| format!("unknown gesture direction: {dir}"))?;
@@ -5578,7 +11402,7 @@ fn win_gesture(
     // arithmetic is exact (openbox, E1). So the verdict waits for a gesture that
     // has been asking for a real displacement for a real amount of time, and asks
     // the only question that cannot be faked: did the window leave the anchor?
-    if dir == "move" && win_gesture_should_probe(&proto) {
+    if (nx != x || ny != y) && win_gesture_should_probe(&proto) {
         let settle = std::time::Duration::from_millis(250);
         let mut st = proto.pos.lock().map_err(|e| e.to_string())?;
         match st.anchor {
@@ -5608,7 +11432,7 @@ fn win_gesture(
                 // the user drag twice; every later press takes the "wm"/"wayland"
                 // branch in wfBegin without any of this running again.
                 eprintln!("[win_drag] the session ignores client positioning — handing this press over mid-gesture");
-                win.start_dragging().map_err(|e| e.to_string())?;
+                hand_over(&win, &dir)?;
             }
         }
     }
@@ -5709,6 +11533,45 @@ struct PosProbe {
     honoured: Option<bool>,
 }
 
+/* #144 toggle 7 (security.rs JIT_OFF_ENV has the why): apply the latched effective JIT value
+   to this process's env BEFORE the first webview (the web process inherits it, JSC reads it
+   at its start). Runs in main() right after security::boot(), single-threaded like
+   present_dmabuf_scope's set_var. The only env reader of toggle 7. */
+fn sec_jit_env(jit: bool) {
+    let (set, rm) = security::jit_plan(jit, std::env::var_os(security::JIT_MARK).is_some());
+    for (k, v) in set {
+        std::env::set_var(k, v);
+    }
+    for k in rm {
+        std::env::remove_var(k);
+    }
+    eprintln!("{}", security::jit_log(jit));
+}
+
+/* #79 (E3, scoped): WebKitGTK's DMA-BUF renderer is kept ON (WebKit's default) everywhere except an X11
+   display with NO compositing manager (no owner of _NET_WM_CM_S<n>; gdk_screen_is_composited reads exactly
+   that). There the box measured the bug: the Excalidraw canvas is painted in the page but the window keeps
+   the old frame until the next event (develop 23/60 opens). UI-side redraws (E1/E1b/E1c) and page-side
+   trailing frames (E2/E2b) did not bring it to 0, so only on that display the renderer falls back to WebKit's
+   non-DMA-BUF path. Wayland (always composited) and composited X11 keep DMA-BUF. An explicit
+   WEBKIT_DISABLE_DMABUF_RENDERER (any value, also =0) is the user's choice and is never overridden.
+   Runs before Tauri creates the first webview (WebKit reads the variable then; the web process inherits it). */
+#[cfg(target_os = "linux")]
+fn present_dmabuf_scope() {
+    use gdk::prelude::*;
+    const VAR: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+    if std::env::var_os(VAR).is_some() || gtk::init().is_err() {
+        return;
+    }
+    let Some(display) = gdk::Display::default() else { return };
+    let screen = display.default_screen();
+    if screen.downcast_ref::<gdkx11::X11Screen>().is_none() || screen.is_composited() {
+        return; // Wayland, or X11 with a compositor: DMA-BUF on
+    }
+    eprintln!("[present] #79: X11 without a compositing manager -> {VAR}=1 for this window (DMA-BUF stays on elsewhere)");
+    std::env::set_var(VAR, "1");
+}
+
 #[cfg(target_os = "linux")]
 fn probe_drag_proto() -> DragProto {
     use gdk::prelude::*;
@@ -5748,7 +11611,62 @@ fn probe_drag_proto() -> DragProto {
 #[tauri::command]
 fn win_move_proto(proto: tauri::State<'_, DragProto>) -> String {
     let honoured = proto.pos.lock().map(|p| p.honoured).unwrap_or(None);
-    drag_path(proto.x11, proto.moveresize, honoured).to_string()
+    drag_path_here(drag_path(proto.x11, proto.moveresize, honoured)).to_string()
+}
+
+/// macOS port: AppKit owns the window move (NSWindow performWindowDragWithEvent behind
+/// tauri's start_dragging), so every press is handed over: "wm".
+/// Windows: the same. start_dragging hands the press to the system's own move loop
+/// (WM_NCLBUTTONDOWN on the caption), which is what gives Aero Snap, Snap Layouts and
+/// drag-to-top-maximises; moving the window ourselves (the "none" path, what the Linux
+/// probe's defaults pick off Linux) works but offers none of them. Nothing is measured
+/// there: a top-level window is always moved by the system.
+/// Elsewhere (Linux) the measured path.
+fn drag_path_here(measured: &'static str) -> &'static str {
+    if cfg!(any(target_os = "macos", windows)) {
+        "wm"
+    } else {
+        measured
+    }
+}
+
+/// #444: a RESIZE gesture is meaningless on a maximized or fullscreen window (it has no free edge;
+/// stock shows no resize cursor there). Pure, so the rule is unit-tested; a "move" is never blocked.
+fn resize_blocked(dir: &str, max: bool, full: bool) -> bool {
+    dir != "move" && (max || full)
+}
+
+/// #444: the native backstop of ui/main.js wrzPaint/wfBegin — true (and logged as
+/// `[win_resize] refused`) when `dir` would resize a maximized / fullscreen window.
+fn resize_refused(win: &tauri::Window, dir: &str) -> bool {
+    let (max, full) = (win.is_maximized().unwrap_or(false), win.is_fullscreen().unwrap_or(false));
+    if !resize_blocked(dir, max, full) {
+        return false;
+    }
+    eprintln!("[win_resize] refused dir={dir} max={max} full={full} (#444)");
+    true
+}
+
+/// winedge: give the press to the WM/compositor — a "move", or a resize from the edge/corner
+/// `dir` (the same n/s/e/w names as gesture_rect). Resizes take the SAME path as moves: where
+/// the window cannot position itself (native Wayland, XWayland), our own geometry can only
+/// grow it to the right and down, so every zone that moves the top or left edge was dead.
+/// tauri 2.13 does not re-export ResizeDirection; its Deserialize is the public way to build one.
+fn hand_over(win: &tauri::Window, dir: &str) -> Result<(), String> {
+    let edge = match dir {
+        "move" => return win.start_dragging().map_err(|e| e.to_string()),
+        "n" => "North",
+        "s" => "South",
+        "e" => "East",
+        "w" => "West",
+        "ne" => "NorthEast",
+        "nw" => "NorthWest",
+        "se" => "SouthEast",
+        "sw" => "SouthWest",
+        _ => return Err(format!("unknown gesture direction: {dir}")),
+    };
+    let edge = serde_json::from_value(serde_json::Value::from(edge)).map_err(|e| e.to_string())?;
+    win.start_resize_dragging(edge).map_err(|e| e.to_string())
 }
 
 /// R33.6b: hand the press to the WM/compositor when this session will not let the
@@ -5770,7 +11688,7 @@ fn win_move_proto(proto: tauri::State<'_, DragProto>) -> String {
 /// lock we hold or a round trip we added, both of which are this app's to fix,
 /// and an op that emits no span renders as fast BY BEING ABSENT.
 #[tauri::command]
-fn win_drag_start(win: tauri::Window, proto: tauri::State<'_, DragProto>) -> Result<String, String> {
+fn win_drag_start(win: tauri::Window, proto: tauri::State<'_, DragProto>, dir: String) -> Result<String, String> {
     // the path the gesture actually took, lifted out of the timed region so the
     // span carries it: "wm" and "none" are different code paths with different
     // costs, and a span that cannot tell them apart is a number without a unit.
@@ -5779,17 +11697,27 @@ fn win_drag_start(win: tauri::Window, proto: tauri::State<'_, DragProto>) -> Res
         "win_drag_start",
         {
             let honoured = proto.pos.lock().map(|p| p.honoured).unwrap_or(None);
-            let p = drag_path(proto.x11, proto.moveresize, honoured);
+            let p = drag_path_here(drag_path(proto.x11, proto.moveresize, honoured));
             taken = p;
+            // #444: a maximized / fullscreen window is never handed to the WM for a RESIZE
+            // (start_resize_dragging); a move is unchanged. The PATH is still returned as
+            // measured: the page stores it (wfProto), so a refusal must not rewrite it.
+            let refused = p != "none" && resize_refused(&win, &dir);
             // Written by the process that actually asks, for the same reason
             // win_gesture logs: a title census that stops updating looks exactly
             // like a handover that never happened.
-            eprintln!("[win_drag] proto={p} handover={}", p != "none");
+            if !refused {
+                eprintln!("[win_drag] proto={p} dir={dir} handover={}", p != "none");
+            }
             // no `?` inside the timed region on purpose: an early return would
             // jump over the measurement, so the FAILING handover — the slow one
             // worth seeing — would be the one case that emits no span.
-            if p != "none" {
-                win.start_dragging().map_err(|e| e.to_string()).map(|()| p.to_string())
+            if p != "none" && !refused {
+                let r = hand_over(&win, &dir).map(|()| p.to_string());
+                if r.is_ok() {
+                    drag_release_guard(&win);
+                }
+                r
             } else {
                 Ok(p.to_string())
             }
@@ -5797,6 +11725,96 @@ fn win_drag_start(win: tauri::Window, proto: tauri::State<'_, DragProto>) -> Res
         serde_json::json!({"path": taken})
     )
 }
+
+/// #71 "when dragging window not working all of the time" — on native Wayland
+/// EVERY OTHER header drag was dead (wldrag, native sway: A=ynynynynyn; stock
+/// Obsidian on the same rig: 10/10).
+///
+/// MECHANISM. ui/main.js wfBegin hands the press over: win_drag_start ->
+/// start_dragging -> tao begin_move_drag -> xdg_toplevel.move. The compositor's
+/// move grab owns the pointer from then on and CONSUMES the button release, so
+/// the webview never gets a release for a press it already delivered to the page.
+/// WebCore keeps that pointer "pressed" (PointerCaptureController pointerIsPressed,
+/// set by mousedown, cleared ONLY by mouseup). The next real press is then a second
+/// press of an already-pressed pointer, which the Pointer Events chord rule turns
+/// into a pointermove (buttons=1), not a pointerdown — ui/main.js never sees the
+/// press, wfBegin never runs, the window does not move. That press's release IS
+/// delivered (no grab is active), un-sticking the pointer, so the drag after it
+/// works: the alternation. Measured in the [wfd:dn,up,..,mvb] census: after 15
+/// drags dn=8 up=7 — every dead drag produced a pointerup with no pointerdown.
+/// (GDK's own event state is clean: stripping BUTTON1_MASK from the next press,
+/// 822212f, changed nothing — the stale bit lives in the web process.)
+///
+/// FIX. Give the webview the release the compositor ate: right after a
+/// successful handover, synthesize a button-1 release at the pointer's position
+/// on the WebKitWebView (widget.event -> WebKit's own release handler -> WebCore
+/// mouseup), which clears the pressed state before any later press arrives. It is
+/// a GTK widget event only — the compositor never sees it, its move grab is
+/// untouched. The page sees one pointerup for the handed-over press (wfEnd is a
+/// no-op without a gesture). Only sessions that hand over (wm / wayland) reach
+/// this; the X11 "none" path is untouched.
+#[cfg(target_os = "linux")]
+fn drag_release_guard(win: &tauri::Window) {
+    let w2 = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        use gtk::glib::translate::{ToGlibPtr, ToGlibPtrMut};
+        use gtk::prelude::*;
+        thread_local! { static WV: std::cell::RefCell<Option<gtk::Widget>> = const { std::cell::RefCell::new(None) }; }
+        fn find(w: &gtk::Widget) -> Option<gtk::Widget> {
+            if w.type_().name() == "WebKitWebView" {
+                return Some(w.clone());
+            }
+            let c = w.downcast_ref::<gtk::Container>()?;
+            c.children().iter().find_map(find)
+        }
+        let wv = WV.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.is_none() {
+                *c = w2.gtk_window().ok().and_then(|g| find(g.upcast_ref::<gtk::Widget>()));
+            }
+            c.clone()
+        });
+        let Some(wv) = wv else {
+            eprintln!("[win_drag] release-guard: no WebKitWebView under the window");
+            return;
+        };
+        let Some(gw) = wv.window() else {
+            eprintln!("[win_drag] release-guard: webview not realized");
+            return;
+        };
+        let Some(dev) = gw.display().default_seat().and_then(|s| s.pointer()) else {
+            eprintln!("[win_drag] release-guard: no seat pointer");
+            return;
+        };
+        let (_, x, y, _) = gw.device_position(&dev);
+        let (rx, ry) = gw.root_coords(x, y);
+        let mut ev = gdk::Event::new(gdk::EventType::ButtonRelease);
+        ev.set_device(Some(&dev));
+        {
+            let p: *mut gdk::ffi::GdkEvent = ev.to_glib_none_mut().0;
+            // SAFETY: gdk_event_new(GDK_BUTTON_RELEASE) allocated a GdkEventButton;
+            // every field written is a plain member of it, and `window` takes a
+            // full reference that gdk_event_free drops with the event.
+            unsafe {
+                let b = p as *mut gdk::ffi::GdkEventButton;
+                (*b).window = gw.to_glib_full();
+                (*b).send_event = 1;
+                (*b).time = 0; // GDK_CURRENT_TIME
+                (*b).x = x as f64;
+                (*b).y = y as f64;
+                (*b).x_root = rx as f64;
+                (*b).y_root = ry as f64;
+                (*b).state = gdk::ffi::GDK_BUTTON1_MASK as _;
+                (*b).button = 1;
+            }
+        }
+        let handled = wv.event(&ev);
+        eprintln!("[win_drag] release-guard: synthetic release at {x},{y} handled={handled}");
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drag_release_guard(_win: &tauri::Window) {}
 
 #[tauri::command]
 fn win_minimize(win: tauri::Window) -> Result<(), String> {
@@ -5845,6 +11863,7 @@ static QUIT_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 static QUIT_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static QUIT_T0: OnceLock<std::time::Instant> = OnceLock::new();
 /// write end of the SIGTERM self-pipe (-1 = no handler installed)
+#[cfg(unix)]
 static TERM_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5866,11 +11885,21 @@ fn quit_step(armed: bool, already_asked: bool) -> QuitStep {
 
 /// SIGTERM back to its default disposition and re-raised: the exit status a
 /// TERM'd process has always had
+#[cfg(unix)]
 fn term_default() -> ! {
+    // not a signal handler (the self-pipe thread / quit_request): File recovery's pending
+    // captures are stored before the default TERM ends the process (FR-STORE-16)
+    FILEHIST.flush_all();
     unsafe {
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
         libc::raise(libc::SIGTERM);
     }
+    std::process::exit(143)
+}
+
+/// Windows has no SIGTERM to re-raise: the status a TERM'd process has on unix, as a plain exit
+#[cfg(windows)]
+fn term_default() -> ! {
     std::process::exit(143)
 }
 
@@ -5911,6 +11940,43 @@ fn quit_request(app: &tauri::AppHandle, why: &str) -> bool {
     }
 }
 
+/// macOS port: the app menu's predefined Quit is NSApp terminate:, which tao turns into a final
+/// exit (no CloseRequested, no preventable ExitRequested): the editor's debounced tail would be
+/// lost. Swap it for our own "Quit Opensidian" (Cmd+Q) that goes through quit_request.
+#[cfg(target_os = "macos")]
+const MAC_QUIT: &str = "os-quit";
+#[cfg(target_os = "macos")]
+fn mac_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
+    // the macOS-facing name is "Opensidian" (bundle.macOS.bundleName: the menu bar, Dock, About);
+    // productName stays "opensidian" for the binary and the Linux packages
+    const NAME: &str = "Opensidian";
+    let menu = Menu::default(app)?;
+    if let Some(MenuItemKind::Submenu(old)) = menu.items()?.into_iter().next() {
+        let quit = MenuItem::with_id(app, MAC_QUIT, format!("Quit {NAME}"), true, Some("CmdOrCtrl+Q"))?;
+        let appm = Submenu::with_items(
+            app,
+            NAME,
+            true,
+            &[
+                &PredefinedMenuItem::about(app, Some(&format!("About {NAME}")), None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::services(app, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::hide(app, Some(&format!("Hide {NAME}")))?,
+                &PredefinedMenuItem::hide_others(app, None)?,
+                &PredefinedMenuItem::show_all(app, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &quit,
+            ],
+        )?;
+        menu.remove(&old)?;
+        menu.insert(&appm, 0)?;
+    }
+    app.set_menu(menu)?;
+    Ok(())
+}
+
 /// CloseRequested (close button -> win_close, Alt+F4, a WM close): held while the UI flushes
 fn quit_event(w: &tauri::Window, e: &tauri::WindowEvent) {
     use tauri::Manager;
@@ -5932,9 +11998,12 @@ fn quit_arm() {
 fn quit_ready(app: tauri::AppHandle, dirty: Option<u32>) {
     let ms = QUIT_T0.get().map(|t| t.elapsed().as_millis()).unwrap_or(0);
     eprintln!("[quit] flushed in {ms}ms dirty={}; exiting", dirty.unwrap_or(0));
+    // the UI's last saves are on disk now: File recovery stores its pending captures (FR-TRIG-21)
+    FILEHIST.flush_all();
     app.exit(0);
 }
 
+#[cfg(unix)]
 extern "C" fn on_term(_: libc::c_int) {
     // async-signal-safe: one write(2) to the self-pipe, nothing else
     let fd = TERM_FD.load(std::sync::atomic::Ordering::SeqCst);
@@ -5947,9 +12016,19 @@ extern "C" fn on_term(_: libc::c_int) {
 /// SIGTERM -> self-pipe -> a plain thread -> quit_request. The handler itself
 /// only writes one byte; a caught disposition resets to default across exec, so
 /// processes we spawn (desk_proc) keep the stock SIGTERM.
+#[cfg(unix)]
 fn install_term(app: tauri::AppHandle) {
     let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    #[cfg(target_os = "linux")]
+    let failed = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0;
+    // no pipe2 on macOS: pipe, then FD_CLOEXEC on both ends (single-threaded at this point)
+    #[cfg(not(target_os = "linux"))]
+    let failed = unsafe {
+        libc::pipe(fds.as_mut_ptr()) != 0
+            || libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC) != 0
+            || libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC) != 0
+    };
+    if failed {
         eprintln!("[quit] SIGTERM flush unavailable: pipe2 failed");
         return;
     }
@@ -5977,6 +12056,10 @@ fn install_term(app: tauri::AppHandle) {
         }
     });
 }
+
+/// Windows: no SIGTERM; the window close (CloseRequested) is the quit path that flushes
+#[cfg(windows)]
+fn install_term(_app: tauri::AppHandle) {}
 
 /* ---------- R36 INTERFACE ZOOM (operator, 2026-09-14: "interface wide zoom,
    not only text") ----------------------------------------------------------
@@ -6079,14 +12162,171 @@ fn set_zoom_cfg(level: f64) {
     cfg_set("zoom", serde_json::json!(level));
 }
 
+/* #220 Language. ~/.opensidian.json "language" = "auto" (absent = auto) or a
+   locales/ code. The webview formats its own text (ui/i18n.js) from the .ftl this
+   hands over; Rust-side text calls i18n::tr(ui_lang(), ..) on the same bytes. */
+fn lang_setting() -> String {
+    cfg_value()["language"].as_str().filter(|s| i18n::valid_setting(s)).unwrap_or(i18n::AUTO).to_string()
+}
+
+/// the language native (Rust-side) text renders in right now
+#[allow(dead_code)]
+fn ui_lang() -> &'static str {
+    i18n::resolve(&lang_setting())
+}
+
+#[derive(serde::Serialize)]
+struct I18nState {
+    /// the persisted setting: "auto" or a language code
+    setting: String,
+    /// what LC_ALL > LC_MESSAGES > LANG of this process maps to
+    system: &'static str,
+    /// [code, native name] in list order
+    langs: Vec<[&'static str; 2]>,
+}
+
+#[tauri::command]
+fn i18n_state() -> I18nState {
+    I18nState {
+        setting: lang_setting(),
+        system: i18n::system_lang(),
+        langs: i18n::LANGS.iter().map(|l| [l.0, l.1]).collect(),
+    }
+}
+
+/// the .ftl source of `lang` plus the English one (the fallback bundle)
+#[tauri::command]
+fn i18n_load(lang: String) -> Result<serde_json::Value, String> {
+    let src = i18n::source(&lang).ok_or_else(|| format!("unknown language {lang:?}"))?;
+    Ok(serde_json::json!({ "lang": lang, "ftl": src, "en": i18n::ftl("en") }))
+}
+
+#[tauri::command]
+fn i18n_set(setting: String) -> Result<(), String> {
+    if !i18n::valid_setting(&setting) {
+        return Err(format!("unknown language {setting:?}"));
+    }
+    cfg_set("language", serde_json::json!(setting));
+    Ok(())
+}
+
+/* #281 (startup flicker): style.css paints body DARK until main.js applyTheme() adds
+   body.theme-light, and main.js is the LAST of ~45 scripts at the end of <body>, so on a
+   light desktop a launch painted a dark shell first (frame timeline vs boot marks: see the
+   #281 PR). This init script runs at document start, before any stylesheet or page script,
+   and puts the SAME decision bootTheme() makes onto <html data-theme>: the stored choice
+   when there is one, else prefers-color-scheme. style.css paints the light palette from that
+   attribute until body carries its own class. `stored` is matched against a closed set
+   (get_theme: "dark" | "light" | None), so no file text ever reaches the script. */
+/// #643: the #281 pinned call shape (`theme_init_js(get_theme().as_deref())`); the OS answer
+/// (oscolor::current(), the Linux portal read at setup) is resolved here, not at the call site.
+fn theme_init_js(stored: Option<&str>) -> String {
+    theme_init_js_os(stored, oscolor::current())
+}
+fn theme_init_js_os(stored: Option<&str>, os: &str) -> String {
+    let s = match stored {
+        Some("dark") => "\"dark\"",
+        Some("light") => "\"light\"",
+        _ => "null",
+    };
+    // #643: the OS answer the backend read (oscolor.rs) outranks the media query for an adapting
+    // window — WebKitGTK's query does not see the desktop's portal color-scheme. Closed set.
+    let o = match os {
+        "dark" => "\"dark\"",
+        "light" => "\"light\"",
+        _ => "null",
+    };
+    format!(
+        "(function(){{var s={s},o={o};window.__OS_SCHEME=o;var t=s||o||(window.matchMedia&&matchMedia(\"(prefers-color-scheme: dark)\").matches?\"dark\":\"light\");document.documentElement.setAttribute(\"data-theme\",t);}})();"
+    )
+}
+
+/* t2fix-b links (T2 0910-dev): ui/boot.js (#510) keeps html AND body clear and body clipped on Linux
+   until main.js knows the corners, because a Round window must never paint its 4 corner pixels. Round
+   needs a compositor (main.js wcPaint), and on an X11 screen WITHOUT one that clear start left the
+   editor pane see-through after the class went (old frames stayed in it: links' alias never read). So
+   the page learns at document start whether the screen is composited (gdk_screen_is_composited, the
+   same read as win_state / present_dmabuf_scope); boot.js stays opaque on "0". Unknown (no GDK
+   display, not Linux): no script, boot.js as before. The value is a closed set: "0" | "1". */
+fn comp_init_js(comp: Option<bool>) -> String {
+    match comp {
+        Some(c) => format!("document.documentElement.setAttribute(\"data-oscomp\",\"{}\");", u8::from(c)),
+        None => String::new(),
+    }
+}
+
+/// page_window runs in setup, on the main thread (GDK is main-thread only)
+#[cfg(target_os = "linux")]
+fn screen_composited() -> Option<bool> {
+    use gdk::prelude::*;
+    gdk::Display::default().map(|d| d.default_screen().is_composited())
+}
+#[cfg(not(target_os = "linux"))]
+fn screen_composited() -> Option<bool> {
+    None
+}
+
+/// #220: the window's i18n boot data, run before any page script (ui/i18n.js): the
+/// setting, the env's language, the list, and the English + resolved .ftl sources,
+/// so the first paint is already translated without an IPC round trip.
+fn i18n_init_js() -> String {
+    let setting = lang_setting();
+    let lang = i18n::resolve(&setting);
+    let v = serde_json::json!({
+        "setting": setting,
+        "system": i18n::system_lang(),
+        "lang": lang,
+        "langs": i18n::LANGS.iter().map(|l| [l.0, l.1]).collect::<Vec<_>>(),
+        "en": i18n::ftl("en"),
+        "ftl": i18n::source(lang),
+        "rtl": i18n::RTL,
+    });
+    // an RTL language is laid out right to left from the first paint (ui/i18n.js keeps
+    // the attribute in step on a live switch); LTR languages get no dir attribute at all
+    let dir = if i18n::is_rtl(lang) { "document.documentElement.setAttribute(\"dir\",\"rtl\");" } else { "" };
+    format!("window.__OS_I18N={v};{dir}")
+}
+
 /// S1: the one origin the window may navigate to. Tauri v2 on Linux serves
 /// frontendDist as `tauri://localhost` — exact scheme, exact host, no port.
 /// Matching on the host alone admitted http(s)://tauri.localhost:<any port>
 /// (any local server answering that name), and matching on the scheme alone
 /// admitted tauri://<any host>. The image scheme is a subresource (<img src>),
 /// never a navigation target, so it is not listed.
+///
+/// Windows (WebView2): the app origin is http://tauri.localhost, and refusing it left a blank
+/// document because the first load was blocked. 06-W6-4: ONLY that scheme, the one tauri.conf.json
+/// configures (no useHttpsScheme): WebView2 intercepts just http://tauri.localhost, while
+/// https://tauri.localhost goes to loopback:443 (any local user's server) and Tauri would still
+/// count it as a local origin (full IPC). tauri://localhost is served by nothing there (an unknown
+/// scheme is an external-protocol launch), so that arm is not(windows). Elsewhere *.localhost is
+/// loopback and would admit any local server answering that name on 80/443.
+#[cfg(any(windows, test))]
+const WIN_APP_SCHEME: &str = "http";
 fn nav_allowed(u: &tauri::Url) -> bool {
-    u.scheme() == "tauri" && u.host_str() == Some("localhost") && u.port().is_none()
+    if u.port().is_some() {
+        return false;
+    }
+    match (u.scheme(), u.host_str()) {
+        #[cfg(not(windows))]
+        ("tauri", Some("localhost")) => true,
+        #[cfg(windows)]
+        (s, Some("tauri.localhost")) if s == WIN_APP_SCHEME => true,
+        _ => false,
+    }
+}
+
+/// 06-W6-7: the env var WebView2 appends to the browser command line
+#[cfg(any(windows, test))]
+const WV2_ARGS_VAR: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+
+/// 06-W6-7: may this WebView2 argument line stand? Not when it opens a DevTools protocol
+/// endpoint (`--remote-debugging-port`, `--remote-debugging-pipe`, `--remote-allow-origins`),
+/// in any case or spelling of the switch prefix. HKLM policy keys are admin-set and out of reach.
+#[cfg(any(windows, test))]
+fn wv2_args_ok(v: &str) -> bool {
+    let l = v.to_ascii_lowercase();
+    !["remote-debugging", "remote-allow-origins"].iter().any(|k| l.contains(k))
 }
 
 fn main() {
@@ -6099,20 +12339,44 @@ fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(spawner::ARG)) {
         std::process::exit(spawner::run(&LiveSpawner));
     }
+    // Agent access (MCP): `opensidian --mcp` (the stdio <-> socket byte relay) and
+    // `opensidian claim PATH` return HERE, before any tauri / GTK / AppKit setup: no
+    // window, no Dock icon, no webview, no migration, no banner (mcp/bridge.rs). Windows:
+    // the release exe is a GUI one (no console), and its standard handles are the pipes the
+    // agent started it with, which is all the relay needs
+    {
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        match argv.get(1).and_then(|a| a.to_str()) {
+            Some("--mcp") => std::process::exit(mcp::bridge::main_mcp(&cfg_value(), &argv[2..])),
+            Some("claim") => std::process::exit(mcp::bridge::main_claim(Path::new(&user_home()), &argv[2..])),
+            _ => {}
+        }
+    }
     // perf-console: state the rule on the console BEFORE anything can breach it.
     // ONE line, printed unconditionally (breach or not), so "unusually long" is a
     // number you can read off the console instead of a promise in a comment. It is
     // also the whole quiet-case output of the feature: healthy run = this line, no
     // warnings. The ceiling itself is pinned in perf.rs; env can only tighten it.
     eprintln!("{}", perf::slow_banner());
-    // wmclass: Wayland app_id + X11 WM_CLASS instance = dev.koto.opensidian, set
+    // 06-W6-7: a CDP port binds loopback with no per-user ACL, so no inherited WebView2
+    // browser-argument line may open one; dropped before any webview environment exists
+    #[cfg(windows)]
+    if std::env::var_os(WV2_ARGS_VAR).is_some_and(|v| !wv2_args_ok(&v.to_string_lossy())) {
+        std::env::remove_var(WV2_ARGS_VAR);
+        eprintln!("[webview2] {WV2_ARGS_VAR} asked for a remote debugging port: ignored");
+    }
+    // wmclass: Wayland app_id + X11 WM_CLASS instance = com.madewithtea.opensidian, set
     // BEFORE GTK starts, so GNOME groups every window under the launcher; the X11
     // class follows after gtk_init via appid::plugin() (appid.rs).
     appid::apply();
+    // #79 (E3): DMA-BUF stays on, except where it is proven to drop frames — see present_dmabuf_scope.
+    #[cfg(target_os = "linux")]
+    present_dmabuf_scope();
     // RENAME MIGRATION (goal opensidian): old -> new table in migrate.rs —
     //   ~/.rustidian.json -> ~/.opensidian.json,
     //   <vault>/.rustidian-bookmarks -> <vault>/.opensidian-bookmarks (per vault, read_bm_tree),
-    //   ~/.local/share/dev.koto.rustidian -> ~/.local/share/dev.koto.opensidian.
+    //   ~/.local/share/<rustidian id> -> ~/.local/share/<APP_ID>; and (goal app-id) every per-OS
+    //   dir of the pre-0.9.9 app id -> the same dir under APP_ID (migrate::home_rows).
     // New wins; else the old is COPIED (never moved/deleted). BEFORE the first
     // cfg read (the vault list below) and before Landlock closes.
     // ENV VARS are a CLEAN rename — the old names are NOT read. Old -> new:
@@ -6131,7 +12395,13 @@ fn main() {
     //   RUSTIDIAN_LL_ALONE          -> OPENSIDIAN_LL_ALONE (test only)
     //   RUSTIDIAN_OTELSINK_CHILD    -> OPENSIDIAN_OTELSINK_CHILD (test only)
     //   localStorage rustidian.graphRenderer -> opensidian.graphRenderer (hidden dev knob)
-    migrate::run_home(&PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())));
+    migrate::run_home(&PathBuf::from(user_home()));
+    // #144: latch the restart-bound Security fields (JIT, lockdown) once, before any window
+    // exists and before the sandbox closes: the running process keeps these values
+    let sec_cfg = cfg_value();
+    let sec_boot = security::boot(&sec_cfg);
+    eprintln!("[sec] boot jit={} lockdown={} lockdownClipboard={}", sec_boot.jit, sec_boot.lockdown, sec_boot.lockdown_clipboard);
+    sec_jit_env(security::effective(&sec_cfg).sec.jit);
     // VAULT_DIR (probes/tests) wins; else the argv vault (vaultarg, README §2) —
     // resolved HERE, before sandbox::enforce below; else last persisted vault if
     // still a dir (R1.6)
@@ -6145,7 +12415,7 @@ fn main() {
     let arg_vault = argv_vault(&args, env_vault.is_some());
     let init = env_vault
         .or(arg_vault)
-        .or_else(|| read_cfg().0.map(PathBuf::from).filter(|p| p.is_dir()));
+        .or_else(|| read_cfg().0.map(PathBuf::from).filter(|p| p.is_dir()).and_then(last_vault_gate));
     // R18.1: open the telemetry sink BEFORE the sandbox closes. Landlock filters
     // path lookups, not open descriptors, and OPENSIDIAN_OTEL routinely names a
     // file outside the write roots (the gate's $OUT). Opening it after enforce()
@@ -6159,9 +12429,11 @@ fn main() {
             // vaultbleed D: the unconfined spawner, started BEFORE the ruleset
             // closes (an exec after enforce() is confined for life)
             let helper = spawner::start();
-            match sandbox::enforce(p) {
-                Ok(s) => eprintln!("landlock: {s:?}"),
-                Err(e) => eprintln!("landlock: off ({e})"),
+            // #293: the answer is published (sandbox::outcome) and decides the bind below
+            let o = sandbox::record(sandbox::enforce(p));
+            eprintln!("{}", o.log_line());
+            if let sandbox::Outcome::Partial { dropped } = o {
+                eprintln!("[sandbox] partially enforced: this kernel lacks {dropped:?}");
             }
             match helper {
                 // only a CONFINED window routes through it; otherwise the
@@ -6179,14 +12451,22 @@ fn main() {
     // writes inside the vault, so it must survive the same confinement a
     // user's own write does. If it does not, the failure is on the console and
     // in the [bseed:] census token, and the vault still opens.
-    // perf-index: one walk + read now, so the first note_open is already warm.
+    // perf-index: one walk + read at boot, so the first note_open is already warm.
+    // issue #106: on a worker thread (bind_vault_boot), overlapped with the
+    // webview start; every reader blocks on the index lock until it is in.
     // vaultbleed: the argv/last-vault boot binds through the SAME set-once
     // bind_vault the picker uses (seed + index build happen inside it).
-    let vault = Vault { root: OnceLock::new(), index: Mutex::new(Index::default()), lock: OnceLock::new(), seed: Mutex::new(None) };
+    let vault = Vault { root: OnceLock::new(), index: Arc::new(Mutex::new(Index::default())), lock: OnceLock::new(), seed: Arc::new(Mutex::new(None)) };
     if let Some(p) = &init {
         // vaultbleed B: a vault already open in another process is refused —
         // no second backend, no window; the other window stays the only one.
-        match bind_vault_locked(&vault, p, &vaultlock::env_lock_dir()) {
+        let restart = switched.as_ref().and_then(|s| spawn::restart_of(&s.token));
+        // #293 (audit F-7): fail closed. The sandbox was asked for and is not in force => the
+        // vault is NOT bound: a native dialog says why, the process exits non-zero.
+        if let sandbox::BootBind::Refuse(why) = sandbox::boot_may_bind(sandbox::landlock_enabled(), sandbox::outcome()) {
+            sandbox::refuse_and_exit(&why, p);
+        }
+        match bind_vault_boot_after(&vault, p, &vaultlock::env_lock_dir(), restart) {
             Ok(()) => {}
             Err(BindErr::Lock(e @ vaultlock::LockErr::Busy(_))) => {
                 eprintln!("opensidian: {e}; not starting a second backend on it (exit {})", vaultlock::DUP_EXIT);
@@ -6216,10 +12496,15 @@ fn main() {
     } else if let Some(p) = &init {
         // goal winsize: a saved record for this vault => start hidden, setup
         // places it (winsize_restore). No record => the config default, as before.
+        // #281: hidden in EITHER case — the window is shown once, when the UI is in
+        // (boot_reveal) or at reveal::FALLBACK (setup arms the timer), never filling in on screen.
         let rec = cfg_value()[winsize::KEY].get(winsize_key(p)).cloned();
-        if let (Some(rec), Some(wc)) = (rec, ctx.config_mut().app.windows.first_mut()) {
+        if let Some(wc) = ctx.config_mut().app.windows.first_mut() {
             wc.visible = false;
-            let _ = WIN_REC.set((rec, (wc.width, wc.height)));
+            BOOT_GATE.arm();
+            if let Some(rec) = rec {
+                let _ = WIN_REC.set((rec, (wc.width, wc.height)));
+            }
         }
     }
     // cp-unrestricted: the window is built in setup (page_window), not by Tauri
@@ -6232,16 +12517,35 @@ fn main() {
         .plugin(appid::plugin())
         .manage(vault)
         .manage(ZoomLevel(Mutex::new(read_zoom_cfg())))
+        .on_menu_event(|_app, _ev| {
+            // macOS port: our Quit (mac_menu) asks the UI to flush like a window close
+            #[cfg(target_os = "macos")]
+            if _ev.id().as_ref() == MAC_QUIT && quit_request(_app, "app quit") {
+                _app.exit(0); // not armed: nothing to wait for
+            }
+        })
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            mac_menu(app.handle())?;
+            // #643: the OS colour scheme BEFORE the first window (Linux portal; GTK + init script follow)
+            oscolor::init(app.handle());
             if let Some(wc) = &page_conf {
                 page_window(app.handle(), wc)?;
             }
             spawn_watcher(app.handle().clone());
+            raise_watch(app.handle().clone()); // #577: another window asked us to come forward
+            agent_sync(app.handle()); // agent access: serve the socket when it is on (mcp/server.rs)
             #[cfg(feature = "devui")]
             devui::start(app.handle().clone()); // goal devui: no-op without OPENSIDIAN_DEV_UI
             install_term(app.handle().clone()); // tab-dataloss: SIGTERM flushes, bounded
             // item 14: a switch-started window whose UI never calls switch_ready
             // is still shown (and frees the old window) after SWITCH_FALLBACK
+            // #281: the vault-boot window is hidden until boot_reveal; fail open after
+            // reveal::FALLBACK so a hung plugin / a stalled UI can never keep it blank
+            if BOOT_GATE.armed() {
+                let h = app.handle().clone();
+                reveal::arm_fallback(&BOOT_GATE, reveal::FALLBACK, move |why| boot_show(&h, why));
+            }
             if SWITCHED.get().is_some() {
                 let h = app.handle().clone();
                 std::thread::spawn(move || {
@@ -6264,7 +12568,7 @@ fn main() {
                     "[win_drag] session: x11={} _NET_WM_MOVERESIZE={} -> path {}",
                     proto.x11,
                     proto.moveresize,
-                    drag_path(proto.x11, proto.moveresize, None)
+                    drag_path_here(drag_path(proto.x11, proto.moveresize, None))
                 );
                 let wayland = !proto.x11;
                 app.manage(proto);
@@ -6289,30 +12593,28 @@ fn main() {
             }
             Ok(())
         })
-        // R31.1 THE DROP HANDLER — 4 lines of body, no behaviour, no I/O, no policy.
-        // Proven end to end by gate phase `osdrop` (a real XDND drag, real pointer).
-        // wry delivers a real XDND drop to Rust and Tauri hands it to us as
-        // WindowEvent::DragDrop (tauri-runtime-wry-2.11.4:4889: for a window's
-        // own content webview the drop is a SYNTHESIZED WINDOW event, not a
-        // webview one), so the DOM never sees a DataTransfer carrying files —
-        // faking a DOM drop in JS would test a path production does not have.
-        // Which note is open and where the caret sits is webview state, so this
-        // re-emits [paths, x, y] under ONE name the UI owns (`drop-files`; x/y =
-        // where it landed, physical px, so the embed goes at the drop point) and
-        // stops: every rule — source checks, name checks, the cap, containment,
-        // no-overwrite — lives in `attach_drop`, reached through `attach_files`.
-        // Caveat, stated because it is real: `emit` serializes to JSON, so a
-        // source path whose bytes are not UTF-8 cannot be carried. It is then
-        // dropped here and the user sees nothing — the same hole Tauri's own
-        // `tauri://drag-drop` payload has. Such a file is never attached, never
-        // half-attached; R31.10.
+        // R31.1 THE DROP TRANSPORT lives in xdnd.rs since #51 (page_window disables
+        // Tauri's own drag-drop handler, so WindowEvent::DragDrop never fires here).
+        // Proven end to end by gate phase `osdrop` (a real XDND drag, real pointer)
+        // and, for the link drag Tauri's handler used to swallow, `droplink`.
+        // A file drop still re-emits [paths, x, y] under ONE name the UI owns
+        // (`drop-files`) and stops: every rule — source checks, name checks, the
+        // cap, containment, no-overwrite — lives in `attach_drop`, reached through
+        // `attach_files`. Caveat, stated because it is real: `emit` serializes to
+        // JSON, so a source path whose bytes are not UTF-8 cannot be carried; such
+        // a file is never attached, never half-attached; R31.10.
         .on_window_event(|w, e| {
+            // #136: the hidden recorder webview is no app window (no size to keep, no quit flow);
+            // an app window that is gone takes its recorder webview (and the mic) with it
+            if audiorec::is_rec(w.label()) {
+                return;
+            }
+            if let tauri::WindowEvent::Destroyed = e {
+                use tauri::Manager;
+                rec_close(w.app_handle(), w.label());
+            }
             winsize_event(w, e); // goal winsize: track + save on close (not the drop)
             quit_event(w, e); // tab-dataloss: a close waits (bounded) for the UI flush
-            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) = e {
-                use tauri::Emitter;
-                let _ = w.emit(DROP_EVENT, (paths, position.x, position.y));
-            }
         })
         // S1: the window is the app, never a browser — every navigation off the
         // app origin (remote http(s), javascript:, file:, ...) is denied here.
@@ -6335,16 +12637,22 @@ fn main() {
         // still answer inline exactly as before.
         .register_asynchronous_uri_scheme_protocol(IMG_SCHEME, |ctx, req, responder| {
             use tauri::Manager;
+            // #144 toggle 4: off = a bodiless 403 for every vault image and PDF page,
+            // before the vault is resolved or the pdf worker queued (nothing is decoded)
+            if let Err(why) = media_allowed(IMG_SCHEME) {
+                eprintln!("[sec] refused {IMG_SCHEME}:{}: {why}", req.uri().path());
+                return responder.respond(tauri::http::Response::builder().status(403).body(Vec::new()).expect("img 403"));
+            }
             let root = cur_vault(&ctx.app_handle().state::<Vault>());
             let target = req.uri().path().trim_start_matches('/').to_string();
             if is_pdf_target(&target) {
                 let not_found = || tauri::http::Response::builder().status(404).body(Vec::new()).expect("pdf 404");
                 let q = pdf::parse_query(req.uri().query());
-                let p = root.as_deref().and_then(|r| pdf_path_in(r, &target));
+                let p = root.as_deref().and_then(|r| pdf_open_in(r, &target));
                 let (Some((page, w)), Some(p)) = (q, p) else {
                     return responder.respond(not_found());
                 };
-                return pdf::queue_render(p, page, w, Box::new(move |png| {
+                return pdf::queue_render_file(p, page, w, Box::new(move |png| {
                     responder.respond(match png {
                         Some(b) => tauri::http::Response::builder()
                             .status(200)
@@ -6358,12 +12666,14 @@ fn main() {
                 }));
             }
             let res = match root.as_deref().and_then(|r| serve_image(r, &target)) {
-                Some((mime, body)) => tauri::http::Response::builder()
-                    .status(200)
-                    .header("Content-Type", mime)
-                    .header("X-Content-Type-Options", "nosniff")
-                    .header("Cache-Control", "no-store")
-                    .body(body),
+                Some((mime, body)) => {
+                    // an SVG is a document format: inert even if opened as one (img_headers)
+                    let mut b = tauri::http::Response::builder().status(200);
+                    for (k, v) in img_headers(mime) {
+                        b = b.header(k, v);
+                    }
+                    b.body(body)
+                }
                 None => tauri::http::Response::builder().status(404).body(Vec::new()),
             }
             .expect("img response");
@@ -6375,9 +12685,18 @@ fn main() {
         .register_uri_scheme_protocol(plugins::SCHEME, |ctx, req| {
             use tauri::Manager;
             let root = cur_vault(&ctx.app_handle().state::<Vault>());
-            let trusted = root.as_deref().is_some_and(|r| plugins::is_trusted(&cfg_value(), r));
+            // #251: ONE config read for the trust flag and the pins; the folder identity keys the pins
+            let cfg = cfg_value();
+            let trusted = root.as_deref().is_some_and(|r| plugins::is_trusted(&cfg, r));
+            let vid = root.as_deref().and_then(|r| plugins::trust_key(r).id);
             let b = tauri::http::Response::builder();
-            match plugins::serve(root.as_deref(), req.uri().path(), trusted) {
+            let served = plugins::serve_pinned(root.as_deref(), req.uri().path(), trusted, &cfg, vid.as_deref());
+            // #144 toggles 8 + 9: community code is about to enter this page's realm — tainted
+            // until the next HTML page (page_csp clears it); set BEFORE the body leaves
+            if matches!(served, plugins::Served::Js(_)) && !security::REALM_PLUGIN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                eprintln!("[sec] realm has community code ({})", req.uri().path());
+            }
+            match served {
                 plugins::Served::Js(body) => b
                     .status(200)
                     .header("Content-Type", "text/javascript; charset=utf-8")
@@ -6394,38 +12713,296 @@ fn main() {
             .map(std::borrow::Cow::Owned)
         })
         .invoke_handler(tauri::generate_handler![
-            list_notes, list_images, canvas_io, canvas_attach, paste_image, read_note, write_note, create_note, render, render_blocks, block_lines, render_view, highlight_blocks, graph, graph_local, graph_view, vault_get, pick_vault,
-            create_vault, create_vault_dir, open_vault_window, switch_show, switch_ready, boot_notice, home_dir, list_dirs, list_folders, create_dir, backlinks, search,
-            list_bookmarks, toggle_bookmark, bookmark_rows, bm_group_new, bm_group_rename, bm_group_delete, bm_move, bm_add, bm_drag, bm_add_at, recent_vaults, rename_note, media_rename, media_read, move_note, update_links, delete_note, link_consent, set_link_consent, strict_line_breaks, set_strict_line_breaks, qs_new_name, readable_line_length, graph_settings, set_graph_settings, tags, tag_counts,
-            get_sidebar_w, set_sidebar_w, log_spans, graph_renderer_pref, type_probe, nob_probe, psg_probe, vb_probe, smoke_css,
-            read_workspace, write_workspace,
-            outline, outgoing, backlinks_ctx, unlinked_mentions, link_mention, get_rside_tab, set_rside_tab, vault_id, ls_get, ls_set, get_theme, set_theme,
+            list_notes, list_images, canvas_io, excal_io, excal_font, excal_net_get, excal_net_set, bases_open, bases_open_src, bases_query, bases_warm, bases_close, bases_list, bases_create, bases_edit, bases_filter_rows, bases_filter_convert, bases_formula_check, bases_view_conf, bases_summary_preview, bases_csv, bases_csv_export, bases_new_item, bases_cell, bases_net_get, bases_net_set, canvas_attach, paste_image, audio_token, audio_rec_start, audio_rec_go, audio_rec_log, audio_rec_started, audio_rec_data, audio_rec_stop, read_note, write_note, create_note, render, render_blocks, block_lines, render_view, highlight_blocks, graph, graph_local, graph_view, vault_get, pick_vault,
+            create_vault, create_vault_dir, open_vault_window, switch_show, switch_ready, boot_reveal, boot_progress, boot_notice, home_dir, pick_folder, list_dirs, list_folders, create_dir, remove_empty_dir, backlinks, search,
+            list_bookmarks, toggle_bookmark, bm_folder_moved, bookmark_rows, bm_group_new, bm_group_rename, bm_title, bm_group_delete, bm_move, bm_add, bm_drag, bm_add_at, bm_add_view, bm_add_view_at, bm_remove, bm_graph_patch, recent_vaults, forget_vault, reveal_vault, rename_vault, drop_vault, rename_note, media_rename, media_read, move_note, update_links, move_file, copy_file, file_reveal, file_open_default, tree_extra_files, explorer_times, delete_note, filehist_opened, qs_files, filehist_files, filehist_versions, filehist_read, filehist_diff, filehist_restore, filehist_clear, link_consent, set_link_consent, strict_line_breaks, set_strict_line_breaks, vim_mode, set_vim_mode, fold_heading, set_fold_heading, qs_new_name, readable_line_length, graph_settings, set_graph_settings, tags, tag_counts, props_index, props_mode, props_notes, props_types, set_prop_type, set_props_mode,
+            get_sidebar_w, set_sidebar_w, log_spans, graph_renderer_pref, type_probe, mac_chrome_probe, nob_probe, psg_probe, vb_probe, smoke_css,
+            read_workspace, write_workspace, wsm_list, wsm_get, wsm_op,
+            outline, outgoing, backlinks_ctx, unlinked_mentions, link_mention, get_rside_tab, set_rside_tab, vault_id, ls_get, ls_set, get_theme, set_theme, os_color_scheme,
             snippets_scan, snippets_enabled, snippet_css, set_snippet_enabled,
-            plugins_state, plugins_set, plugin_io, plugin_vfs, desk_proc_spawn, desk_proc_read, desk_proc_write, desk_proc_end, desk_proc_kill,
+            plugins_state, plugins_set, plugins_pin_ack, plugin_io, plugin_vfs, desk_proc_spawn, spawn_allow_list, spawn_allow_revoke, security_get, security_set, security_restart, agent_get, agent_set, agent_token_show, agent_revoke, agent_activity, security_mic_set, security_dev_set, desk_proc_read, desk_proc_write, desk_proc_end, desk_proc_kill,
             desk_net_listen, desk_net_accept, desk_net_close, desk_sock_read, desk_sock_write, desk_sock_end, desk_sock_destroy,
             desk_http_request, desk_shell,
             plugin_store::store_list, plugin_store::store_detail, plugin_store::store_install, plugin_store::store_uninstall,
-            updates::update_check,
+            updates::update_check, updates::update_auto, updates::update_dismiss, updates::update_auto_get, updates::update_auto_set,
             themes_scan, theme_css, get_css_theme, set_css_theme, theme_seed_report, vault_css_watch,
             get_quickfont, set_quickfont, get_fonts, set_font, font_families,
-            get_hotkeys, set_hotkeys, open_external, save_debounce_ms, attach_files,
+            get_hotkeys, set_hotkeys, open_external, save_debounce_ms, attach_files, attach_typed, clip::clip_text, clip::clip_has_text, clip::clip_set_text, mdtable::table_op, export_pdf,
             win_rect, win_gesture, win_move_proto, win_drag_start, win_minimize, win_toggle_max, win_close, quit_arm, quit_ready,
             tab_removed, insert_datetime,
-            zoom, zoom_get, pdf_info,
+            zoom, zoom_get, i18n_state, i18n_load, i18n_set, pdf_info,
             // cp-secrets
             secrets::secrets_op,
-            settings::settings_model
+            agentchat::cmds::agentchat_cfg_get, agentchat::cmds::agentchat_cfg_set, agentchat::cmds::agentchat_policy_set, agentchat::cmds::agentchat_key_set, agentchat::cmds::agentchat_key_clear, agentchat::cmds::agentchat_models_fetch, agentchat::perm::agentchat_perm_answer,
+            agentchat::sess::agentchat_sessions, agentchat::sess::agentchat_session_new, agentchat::sess::agentchat_session_open, agentchat::sess::agentchat_send, agentchat::sess::agentchat_stop, agentchat::sess::agentchat_session_model, agentchat::sess::agentchat_session_delete, agentchat::sess::agentchat_sessions_move, agentchat::sess::agentchat_session_rename, agentchat::sess::agentchat_session_mode,
+            settings::settings_model,
+            // goal tpl-ui: the Templates core plugin (tplcmd.rs)
+            tplcmd::tpl_list, tplcmd::tpl_render, tplcmd::tpl_apply_ops, tplcmd::tpl_templater_import, tplcmd::tpl_trigger
         ])
-        .run(ctx)
-        .expect("tauri run");
+        .build(ctx)
+        .expect("tauri build")
+        .run(|_app, _ev| {
+            // #275: the launched app's Dock image = the gray-tile icon (tauri's cfg(dev) Ready
+            // hook has just set it to the bare window logo; see macos::dock_icon)
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Ready = &_ev {
+                if !macos::dock_icon(macos::DOCK_ICON_PNG) {
+                    eprintln!("[dock] gray-tile Dock icon not set");
+                }
+            }
+            // macOS port: the app menu's Quit (Cmd+Q) is NSApp terminate:, which closes no window —
+            // CloseRequested never fires, so without this the debounced tail of the typing is lost.
+            // A USER exit (code None) asks the UI to flush exactly like a window close; quit_ready's
+            // own app.exit(0) (code Some) and the grace exit pass through.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &_ev {
+                if !quit_request(_app, "app quit") {
+                    api.prevent_exit();
+                }
+            }
+            // 098 file history (FR-TRIG-21 / FR-STORE-16, DEVIATE-SAFER): every orderly exit
+            // (quit_ready after the UI flush, the grace exit, an unarmed close) ends here — the
+            // history captures still deferred by the snapshot interval are stored now, after
+            // the UI's last writes, instead of dying with the process.
+            if let tauri::RunEvent::Exit = &_ev {
+                if let Some(rt) = mcp::server::RUNTIME.get() {
+                    rt.flush_state(); // an agent state save paced for later is written now
+                }
+                let n = FILEHIST.flush();
+                if n > 0 {
+                    eprintln!("[history] exit: {n} deferred capture(s) stored");
+                }
+            }
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// F1a/F1d wiring: export_pdf_core renders (and so fetches) only inside
+    /// render_after_dialog, after the save dialog; remote images go through the
+    /// per-export RemoteBudget built from the EFFECTIVE remoteMedia value, and
+    /// fetch_remote is never called around it.
+    #[test]
+    fn pdf_export_fetches_after_the_dialog_under_effective_remote_media() {
+        let src = include_str!("main.rs");
+        let a = src.find("fn export_pdf_core(").expect("export_pdf_core");
+        let b = &src[a..a + src[a..].find("\n}\n").expect("end")];
+        let dialog = b.find("pdfsave::save_dialog(").expect("dialog");
+        let render = b.find("pdfexport::render_html_with(").expect("render");
+        let gate = b.find("pdfexport::render_after_dialog(ask, render)?").expect("render_after_dialog");
+        assert!(dialog < render && render < gate, "render must be a closure handed to render_after_dialog");
+        assert_eq!(b.matches("render_html_with(").count(), 1);
+        assert!(b.contains("let remote_ok = security::effective(&cfg_value()).sec.remote_media;"));
+        assert!(b.contains("remote: pdfexport::RemoteBudget::new(remote_ok)"));
+        assert!(!b.contains("fetch_remote("));
+        let a = src.find("fn resolve_uncached(").expect("resolve_uncached");
+        let r = &src[a..a + src[a..].find("\n    }\n").expect("end")];
+        assert_eq!(r.matches("fetch_remote(").count(), 1);
+        assert!(r.contains("self.remote.fetch(url, &mut |u: &str, cap: u64| pdfexport::fetch_remote(u, cap))?"));
+        assert_eq!(src.matches(&format!("{}{}", "pdfexport::fetch_", "remote(")).count(), 2, "only resolve_uncached (+ this test's literal) call it");
+    }
+
+    #[test]
+    fn pdf_export_open_after_goes_through_spawn_toggle_and_consent() {
+        let src = include_str!("main.rs");
+        let a = src.find("async fn export_pdf(").expect("export_pdf");
+        let b = &src[a..a + src[a..].find("\n}\n").expect("end")];
+        assert!(b.contains("pdf_opt_bool(&opts, \"open_after_export\", false)"), "default is OFF");
+        assert!(b.contains("pdf_open_exported(&win, &root, path).await"), "open after export uses the helper");
+        let a = src.find("async fn pdf_open_exported(").expect("pdf_open_exported");
+        let b = &src[a..a + src[a..].find("\n}\n").expect("end")];
+        let spawn = b.find("spawn_allowed(\"shell path\", None)?").expect("spawn toggle");
+        let prep = b.find("desk_proc::shell_prepare(").expect("prepare");
+        let ask = b.find("consent::ask(slot, win.clone(), consent::Kind::Spawn, consent::open_question(&opener, &t.arg))").expect("consent");
+        let open = b.find("desk_proc::shell_open(").expect("open");
+        assert!(spawn < prep && prep < ask && ask < open, "toggle, prepare, consent, then open");
+    }
+
+    #[test]
+    fn pdf_local_image_prefers_exact_path_over_suffix() {
+        // exact vault path wins over an earlier suffix match
+        let images = vec!["other/img.png".to_string(), "img.png".to_string()];
+        assert_eq!(pdf_local_image(Path::new("note.md"), &images, "img.png").as_deref(), Some("img.png"));
+        // note-relative exact path wins over the vault-relative candidate
+        let images = vec!["img.png".to_string(), "sub/img.png".to_string()];
+        assert_eq!(pdf_local_image(Path::new("sub/note.md"), &images, "img.png").as_deref(), Some("sub/img.png"));
+        // suffix fallback still works when no exact path exists
+        let images = vec!["other/img.png".to_string()];
+        assert_eq!(pdf_local_image(Path::new("note.md"), &images, "img.png").as_deref(), Some("other/img.png"));
+    }
+
+    /// #577 READY §2 b: the new name of a vault folder is one plain path component
+    #[test]
+    fn intro_rename_name_rules() {
+        for ok in ["Vault 07", "notes-2", "Ünïcødé", "a.b"] {
+            assert_eq!(vault_name_ok(ok), Ok(()), "{ok:?}");
+        }
+        for bad in ["", " x", "x ", ".", "..", ".hidden", "a/b", "a\\b", "a\0b", "a\nb", &"x".repeat(256)] {
+            assert!(vault_name_ok(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    /// #577: a drop opens exactly ONE existing directory under the vault rules
+    #[test]
+    fn intro_drop_takes_one_folder_only() {
+        // the fixture lives under the temp dir's REAL spelling: on macOS temp_dir() is
+        // /var/folders/.. and /var is a symlink to /private/var, so the path as dropped is refused
+        // (S4 denies /var; on Linux a symlinked TMPDIR would hit the #504 link gate). shown_vault_path
+        // drops the \\?\ that canonicalize() adds on Windows: a dropped path is the plain form.
+        let tmp = shown_vault_path(fs::canonicalize(std::env::temp_dir()).unwrap());
+        let d = tmp.join(format!("opensidian-introdrop-{}", std::process::id()));
+        let (a, b, f) = (d.join("A"), d.join("B"), d.join("note.md"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(&f, "x").unwrap();
+        // drop_vault_paths returns the SHOWN form (Windows: no \\?\ prefix), the same helper here
+        let want = shown_vault_path(fs::canonicalize(&a).unwrap()).display().to_string();
+        assert_eq!(drop_vault_paths(std::slice::from_ref(&a)), Ok(want));
+        assert!(drop_vault_paths(&[]).is_err());
+        assert!(drop_vault_paths(&[a.clone(), b.clone()]).unwrap_err().contains("2 items"));
+        assert!(drop_vault_paths(&[f]).unwrap_err().contains("is a file"));
+        assert!(drop_vault_paths(&[d.join("gone")]).is_err());
+        assert!(drop_vault_paths(&[PathBuf::from("rel")]).is_err());
+        #[cfg(unix)]
+        assert!(drop_vault_paths(&[PathBuf::from("/etc")]).unwrap_err().contains("not allowed"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #577 READY §2 c: a taken name is refused by the rename itself, and nothing moves
+    #[test]
+    fn intro_rename_never_replaces() {
+        let d = std::env::temp_dir().join(format!("opensidian-introren-{}", std::process::id()));
+        let (a, b, c) = (d.join("A"), d.join("B"), d.join("C"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap(); // EMPTY: plain rename(2) would silently replace it
+        fs::write(a.join("n.md"), "keep").unwrap();
+        assert!(rename_noreplace(&a, &b).is_err(), "an existing (even empty) target must be refused");
+        assert_eq!(fs::read_to_string(a.join("n.md")).unwrap(), "keep");
+        assert!(b.read_dir().unwrap().next().is_none(), "the target is untouched");
+        rename_noreplace(&a, &c).unwrap();
+        assert!(!a.exists() && c.join("n.md").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #577: the row-menu commands are registered, and each one names the registry first
+    #[test]
+    fn intro_commands_registered_and_registry_gated() {
+        let src = include_str!("main.rs");
+        for c in ["forget_vault", "reveal_vault", "rename_vault", "drop_vault"] {
+            assert!(src.contains(&format!(" {c}, ")), "{c} must be in the invoke handler");
+        }
+        for (f, first) in [("fn forget_vault(", "recent_entry(&path)?"), ("fn reveal_vault(", "recent_entry(&path)?"), ("fn rename_vault_in(", "recent_entry(path)?"), ("fn drop_vault(", "dropticket::take(")] {
+            let body = &src[src.find(f).expect(f)..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(body.contains(first), "{f} must start from {first}");
+        }
+        // Show in Files: argv, never a shell
+        let rv = &src[src.find("#[cfg(unix)]\nfn reveal_now(").unwrap()..];
+        let rv = &rv[..rv.find("\n}\n").unwrap()];
+        assert!(rv.contains(".arg(dir)") && !rv.contains("\"sh\"") && !rv.contains("-c"));
+    }
+
+    /// Windows: a PDF card's frame fills the card instead of following its width, or the
+    /// 15 px WebView2 scrollbar makes it loop between two sizes (the card flickers). The
+    /// rule is added only where navigator.platform says Win: Linux keeps its layout.
+    #[test]
+    fn windows_pdf_card_fills_the_card_and_only_there() {
+        let js = include_str!("../../ui/plugins/canvas-files.js");
+        let rule = "(/Win/.test(navigator.platform) ? \".canvas-node-container > .canvas-file-pdf { height: 100% !important }\\n\" : \"\")";
+        assert!(js.contains(rule), "the Windows-only PDF card rule is missing");
+        assert_eq!(js.matches(".canvas-file-pdf { height: 100% !important }").count(), 1, "only the Windows branch sets it");
+    }
+
+    /* CC1 (PR #42 round 12, CodeAnt): the trust key is canonicalize(vault root) — a path lookup
+       that stands still on a stalled FUSE/NFS vault. Whatever runs while the lifecycle lock is
+       held (the trust recheck under it in desk_net::listen_trusted_via and desk_proc::shell_open,
+       the tail of desk_proc_spawn and of plugins_set's write after `lifecycle()`) must not do it,
+       or that mount holds up every trust-OFF, kill_all, close_all and spawn. The commands take a
+       tauri State and open native dialogs, so this reads their source: (a) desk_net_listen and
+       desk_shell compute the key before the call that takes the lock, and the closure handed to
+       it only compares keys (is_trusted_key); (b) desk_proc_spawn and plugins_set do no lookup
+       from their last `lifecycle()` to the end of the command. Comments are not code. */
+    #[test]
+    fn cc1_no_trust_key_path_lookup_under_the_lifecycle_lock() {
+        let src = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+        let code = |l: &str| -> String {
+            let t = l.trim_start();
+            if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
+                return String::new();
+            }
+            match l.find(" // ") { Some(i) => l[..i].to_string(), None => l.to_string() }
+        };
+        let body = |name: &str| -> Vec<String> {
+            let lines: Vec<&str> = src.lines().collect();
+            let head = format!("fn {name}(");
+            let i = lines.iter().position(|l| l.contains(&head) && !l.trim_start().starts_with("//")).unwrap_or_else(|| panic!("no fn {name}"));
+            let j = i + lines[i..].iter().position(|l| *l == "}").unwrap_or_else(|| panic!("fn {name} unterminated"));
+            lines[i..=j].iter().map(|l| code(l)).collect()
+        };
+        const LOOKUP: [&str; 3] = ["plugins::is_trusted(", "trust_key(", "canonicalize"];
+        let looks_up = |l: &str| LOOKUP.iter().find(|p| l.contains(*p)).copied();
+        // (a) the lock is taken inside the callee; the closure runs under it
+        for (name, call) in [("desk_net_listen", "desk_net::listen_trusted("), ("desk_shell", "desk_proc::shell_open(")] {
+            let b = body(name);
+            let k = b.iter().position(|l| l.contains("let key = plugins::trust_key(&root);")).unwrap_or_else(|| panic!("{name}: the trust key is not computed up front"));
+            let c = b.iter().position(|l| l.contains(call)).unwrap_or_else(|| panic!("{name}: no {call}"));
+            assert!(k < c, "{name}: the trust key is computed after {call} (under the lock it takes)");
+            assert!(b.iter().any(|l| l.contains("|| plugins::is_trusted_key(&cfg_value(), &key)")), "{name}: the trust closure does not compare the precomputed key");
+            for l in b.iter().filter(|l| l.contains("||")) {
+                assert!(looks_up(l).is_none(), "{name}: a closure does a path lookup ({:?}): {}", looks_up(l), l.trim());
+            }
+        }
+        // (b) the lock is taken in the command itself: nothing after it looks a path up
+        for name in ["desk_proc_spawn", "plugins_set"] {
+            let b = body(name);
+            let at = b.iter().rposition(|l| l.contains("desk_proc::lifecycle()")).unwrap_or_else(|| panic!("{name}: takes no lifecycle lock"));
+            for l in &b[at..] {
+                assert!(looks_up(l).is_none(), "{name}: a path lookup ({:?}) after the lifecycle lock: {}", looks_up(l), l.trim());
+            }
+        }
+    }
+
     fn nav(s: &str) -> bool {
         nav_allowed(&tauri::Url::parse(s).unwrap())
+    }
+
+    /* #74: the webview can LIST and REVOKE grants, never add one. Read the source: the only
+       code line that builds Op::SpawnAllowAdd is inside desk_proc_spawn (the grant closure run
+       after the native dialog's Always), and the two Settings commands are registered while no
+       other spawn_allow_* command exists. Comments are not code. */
+    #[test]
+    fn a74_only_the_spawn_dialog_adds_a_grant() {
+        let src = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+        let tests_at = src.find("#[cfg(test)]\nmod tests").expect("tests module");
+        let lines: Vec<&str> = src[..tests_at].lines().collect();
+        let is_code = |l: &str| {
+            let t = l.trim_start();
+            !(t.starts_with("//") || t.starts_with("/*") || t.starts_with('*'))
+        };
+        let head = lines.iter().position(|l| l.starts_with("async fn desk_proc_spawn(")).expect("fn desk_proc_spawn");
+        let end = head + lines[head..].iter().position(|l| *l == "}").expect("desk_proc_spawn unterminated");
+        let adds: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| is_code(l) && l.contains("SpawnAllowAdd")).map(|(i, _)| i).collect();
+        assert_eq!(adds.len(), 1, "expected exactly one SpawnAllowAdd in main.rs, found {adds:?}");
+        assert!(adds.iter().all(|i| (head..=end).contains(i)), "SpawnAllowAdd outside desk_proc_spawn at {adds:?}");
+        let cmds: Vec<&str> = lines.iter().filter(|l| l.contains("fn spawn_allow_")).copied().collect();
+        assert_eq!(cmds.len(), 2, "spawn_allow commands: {cmds:?}");
+        assert!(cmds.iter().any(|l| l.contains("fn spawn_allow_list(")) && cmds.iter().any(|l| l.contains("fn spawn_allow_revoke(")));
+        let reg = &src[src.find("generate_handler![").unwrap()..];
+        assert!(reg.contains("spawn_allow_list, spawn_allow_revoke"), "the Settings commands are not registered");
+    }
+
+    /// dev-red3: a rebuilt Allowed programs card shows the last list at once (no empty card
+    /// whose census still claims [cpa:] grants without a [cpar:] Revoke), then the fresh answer
+    #[test]
+    fn allowed_programs_rebuild_shows_the_last_answer_at_once() {
+        let js = include_str!("../../ui/plugins/settings.js");
+        let f = &js[js.find("function buildAllowed(").expect("buildAllowed")..];
+        let f = &f[..f.find("async function revokeAllowed(").expect("revokeAllowed")];
+        let (cached, fresh) = (f.find("if (saLast) paint(saLast, true);").expect("cached paint"), f.find("inv(\"spawn_allow_list\")").expect("list call"));
+        assert!(cached < fresh, "the cached paint must come before the list call");
+        assert!(f.contains("if (!cached) { saLast = r; saSeq++; }"), "only a fresh answer is remembered and counted");
     }
 
     // tab-dataloss: the slow-write hook is inert unless set to a sane value
@@ -6450,6 +13027,25 @@ mod tests {
         assert!(QUIT_GRACE <= std::time::Duration::from_secs(5));
     }
 
+    /// Windows folder picker: the command is registered, the page reaches it from ONE place
+    /// (winBrowse) and enters that mode only on Windows; Linux and macOS keep the in-app list.
+    /// The dialog only fills the path: opening still goes through pickerGo -> pick_vault.
+    #[test]
+    fn windows_folder_dialog_is_wired_on_windows_only() {
+        let src = include_str!("main.rs");
+        let reg = &src[src.find("generate_handler![").unwrap()..];
+        assert!(reg.contains("home_dir, pick_folder, list_dirs,"), "pick_folder is not registered");
+        let ui = include_str!("../../ui/main.js");
+        assert!(ui.contains("const OS_WIN = /Win/.test(navigator.platform);"));
+        assert_eq!(ui.matches("inv(\"pick_folder\"").count(), 1, "the dialog is opened from one place");
+        let wb = &ui[ui.find("async function winBrowse() {").expect("winBrowse")..];
+        let wb = &wb[..wb.find("\n}\n").unwrap()];
+        assert!(wb.contains("inv(\"pick_folder\""), "pick_folder is called outside winBrowse");
+        assert!(!wb.contains("pick_vault") && !wb.contains("create_vault"), "the dialog must only fill the path");
+        assert_eq!(ui.matches("winFolderMode(").count(), 2, "one definition, one call");
+        assert!(ui.contains("  if (OS_WIN) return winFolderMode(m);\n"), "winFolderMode only on Windows");
+    }
+
     #[test]
     fn tabdl_quit_is_wired() {
         // both quit paths reach quit_request, and the UI side answers it
@@ -6466,17 +13062,33 @@ mod tests {
 
     #[test]
     fn appguard_nav_app_origin_allowed() {
-        assert!(nav("tauri://localhost"));
-        assert!(nav("tauri://localhost/index.html"));
-        assert!(nav("tauri://localhost/#/note"));
+        // http://tauri.localhost is the Windows/WebView2 origin only (gated in nav_allowed);
+        // 06-W6-4: https://tauri.localhost (loopback:443 there) and tauri:// are refused on Windows
+        if cfg!(windows) {
+            assert!(nav("http://tauri.localhost"));
+            assert!(nav("http://tauri.localhost/index.html"));
+            assert!(!nav("https://tauri.localhost"));
+            assert!(!nav("https://tauri.localhost/index.html"));
+            assert!(!nav("tauri://localhost"));
+        } else {
+            assert!(nav("tauri://localhost"));
+            assert!(nav("tauri://localhost/index.html"));
+            assert!(nav("tauri://localhost/#/note"));
+            assert!(!nav("http://tauri.localhost"));
+            assert!(!nav("https://tauri.localhost"));
+        }
+        // the scheme admitted on Windows is the one the config serves: no useHttpsScheme anywhere
+        assert_eq!(WIN_APP_SCHEME, "http");
+        for conf in [include_str!("../tauri.conf.json"), include_str!("../tauri.windows.conf.json")] {
+            assert!(!conf.contains("useHttpsScheme"), "useHttpsScheme changes the WebView2 origin: change WIN_APP_SCHEME with it");
+        }
     }
 
     #[test]
     fn appguard_nav_lookalikes_refused() {
         for u in [
-            "http://tauri.localhost",
-            "https://tauri.localhost",
             "https://tauri.localhost:1234",
+            "http://tauri.localhost:8080",
             "tauri://evil",
             "tauri://localhost:8080",
             "tauri://localhost.evil",
@@ -6564,6 +13176,33 @@ mod tests {
         assert!(!render_with("%%hidden%%\n# Visible\n", &[], &[], true).contains("<p>"));
     }
 
+    /// #533 (CommonMark 0.31.2 4.1 / 4.3, stock 1.13.7 black-box): only a "---" block on LINE 1 is
+    /// frontmatter. A "---" pair later in the note is a thematic break + a setext H2 + ..., not a hidden
+    /// metadata block; a "..." closer and an empty block still hide; an unclosed top "---" is a break.
+    #[test]
+    fn reading_view_metadata_only_at_line_one() {
+        let r = |s: &str| render_with_br(s, &[], &[], true, false);
+        let later = r("C:f05\n\n---\na: 1\n---\n\nafter\n");
+        assert!(later.contains("<hr"), "later pair lost its break: {later}");
+        assert!(later.contains(">a: 1</h2>"), "later pair lost its setext H2: {later}");
+        assert!(later.contains("after"), "{later}");
+        assert_eq!(block_lines_of("C:f05\n\n---\na: 1\n---\n\nafter\n"), vec![1, 3, 4, 7]);
+        // line-1 frontmatter: nothing rendered, later lines keep their numbers
+        for fm in ["---\na: 1\n---\nbody\n", "---\na: 1\n...\nbody\n", "---\n---\nbody\n", "---  \r\na: 1\r\n---\r\nbody\r\n"] {
+            let h = r(fm);
+            assert!(!h.contains("<hr") && !h.contains("a: 1") && h.contains("<p>body</p>"), "{fm:?} -> {h}");
+            assert_eq!(block_lines_of(fm), vec![fm.lines().position(|l| l == "body").unwrap() as u32 + 1], "{fm:?}");
+        }
+        let last = r("---\na: 1\n---");
+        assert!(!last.contains("a: 1") && !last.contains("<hr"), "a closer on the last line without a newline: {last}");
+        // unclosed top "---": a thematic break, the text stays
+        let open = r("---\n\nbody\n");
+        assert!(open.contains("<hr") && open.contains("<p>body</p>"), "{open}");
+        // a setext heading and a plain break elsewhere are unchanged
+        assert!(r("Title\n---\n").contains(">Title</h2>"));
+        assert_eq!(r("a\n\n---\n\nb\n").matches("<hr").count(), 1);
+    }
+
     #[test]
     fn hotkeys_clean_keeps_shape_drops_garbage() {
         let v = serde_json::json!({
@@ -6610,13 +13249,33 @@ mod tests {
         assert_eq!(vfs_sync_answer(Some(&root), true, true, &q("exists", "zz.md")), (200, serde_json::json!({ "ok": false })));
         let (s, v) = vfs_sync_answer(Some(&root), true, true, &q("read", "a.md"));
         assert_eq!((s, v["ok"].as_str()), (200, Some("aGk=")));
-        let (s, v) = vfs_sync_answer(Some(&root), true, true, &q("read", "/etc/passwd"));
+        // an absolute host path: unix "/etc/passwd", on Windows a drive-letter path (a leading "/" is
+        // vault-relative there, see vaultfs::plugin_rel)
+        let host = if cfg!(windows) { "C:/Windows/win.ini" } else { "/etc/passwd" };
+        let (s, v) = vfs_sync_answer(Some(&root), true, true, &q("read", host));
         assert_eq!(s, 200);
         assert!(v["err"].as_str().is_some_and(|e| e.starts_with("EPERM")), "{v}");
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// #296: the sync frame's header lets nothing load or run in it; the only thing it adds is
+    /// connect-src 'self', and only while the vault is trusted (vfs_sync's own condition)
+    #[test]
+    fn vfs_frame_csp_is_empty_but_for_the_trusted_sync_connection() {
+        let dirs = |c: &str| c.split(';').map(str::trim).map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(dirs(vfs_frame_csp(false)), ["default-src 'none'"]);
+        assert_eq!(dirs(vfs_frame_csp(true)), ["default-src 'none'", "connect-src 'self'"]);
+        for t in [false, true] {
+            let c = vfs_frame_csp(t);
+            for d in ["script-src", "worker-src", "img-src", "media-src", "style-src", "frame-src", "unsafe", "blob:", "http"] {
+                assert!(!c.contains(d), "the sync frame CSP gained {d} (trusted={t}): {c}");
+            }
+        }
+        assert_ne!(VFS_FRAME_PATH, VFS_SYNC_PATH);
+    }
+
     /// git-chmod: chmod rides the trusted sync route only, mode masked to 0o777
+    #[cfg(unix)]
     #[test]
     fn vfs_sync_chmod_is_trusted_masked_and_confined() {
         use std::os::unix::fs::PermissionsExt;
@@ -6641,6 +13300,122 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("sub")).unwrap();
         root
+    }
+
+    /* #579: remove_empty_dir removes an EMPTY real folder only: a folder with a file left in it, a file, a dot
+       folder, "..", an absolute path and a symlinked folder (even one pointing at an empty dir) are refused and stay. */
+    #[test]
+    fn remove_empty_dir_removes_only_an_empty_real_folder() {
+        let root = tmp_vault("rmemptydir");
+        fs::create_dir_all(root.join("A/B")).unwrap();
+        fs::create_dir_all(root.join("Full")).unwrap();
+        fs::write(root.join("Full/.hidden"), "x").unwrap();
+        fs::write(root.join("f.md"), "x").unwrap();
+        fs::create_dir_all(root.join(".obsidian/e")).unwrap();
+        let outside = root.with_extension("out");
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).unwrap();
+        assert!(remove_empty_dir_in(&root, "A").is_err(), "a folder holding a folder stays");
+        assert!(remove_empty_dir_in(&root, "Full").is_err(), "a hidden file keeps its folder");
+        assert!(remove_empty_dir_in(&root, "f.md").is_err(), "a file is never removed");
+        assert!(remove_empty_dir_in(&root, ".obsidian/e").is_err(), "a dot folder is refused");
+        assert!(remove_empty_dir_in(&root, "../x").is_err());
+        assert!(remove_empty_dir_in(&root, outside.to_str().unwrap()).is_err(), "an absolute path is refused");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("L")).unwrap();
+            assert!(remove_empty_dir_in(&root, "L").is_err(), "a symlink is not a folder of the vault");
+            assert!(outside.is_dir() && root.join("L").symlink_metadata().is_ok());
+        }
+        remove_empty_dir_in(&root, "A/B").unwrap();
+        remove_empty_dir_in(&root, "A").unwrap();
+        assert!(!root.join("A").exists());
+        assert!(root.join("Full/.hidden").is_file() && root.join("f.md").is_file() && root.join(".obsidian/e").is_dir());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /* FR-TYPES-11: the quick switcher's file rows = every regular file that is not a note / canvas, no dot entry,
+       no symlink, no non-UTF-8 name; the switcher wires them (picking one never creates a note). */
+    #[test]
+    fn filehist_qs_files_lists_the_other_files_only() {
+        let root = tmp_vault("qsfiles");
+        for f in ["N.md", "Up.MD", "Data.base", "B.canvas", "C.CANVAS", "pic.png", "notes.txt", "sub/deep.pdf", ".Dot.md", ".dotfile.txt"] {
+            fs::write(root.join(f), "x").unwrap();
+        }
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        fs::write(root.join(".hidden/h.txt"), "x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let out = std::env::temp_dir().join(format!("opensidian-qsfiles-out-{}", std::process::id()));
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join("o.txt"), "x").unwrap();
+            std::os::unix::fs::symlink(out.join("o.txt"), root.join("link.txt")).unwrap();
+            std::os::unix::fs::symlink(&out, root.join("linkdir")).unwrap();
+            match fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xff.txt")), "x") {
+                Ok(()) => {}
+                // macOS APFS refuses a non-UTF-8 name outright (EILSEQ, "Illegal byte
+                // sequence"): such a file cannot exist there, so there is nothing to
+                // skip; any other error, or this one off macOS, still fails the test
+                Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EILSEQ) => {}
+                Err(e) => panic!("creating the non-UTF-8 name failed: {e}"),
+            }
+        }
+        assert_eq!(qs_files_in(&root), ["Data.base", "Up.MD", "notes.txt", "pic.png", "sub/deep.pdf"]);
+        let js = include_str!("../../ui/main.js");
+        assert!(js.contains("qsFiles = await inv(\"qs_files\")"), "the switcher reads its file rows");
+        assert!(js.contains("concat(qsFiles.map("), "file rows are switcher rows");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /* File recovery wiring: the real note writers feed the history with the
+       stock-visible policy (interval 0 = every save is a row), a delete adds
+       no row (A9), a rename does not carry history (A11), the watcher's
+       external edit is a row (A8), and the core plugin switch turns it off. */
+    #[test]
+    fn filehist_writers_feed_the_file_recovery_store() {
+        let root = tmp_vault("filehist-wire");
+        let data = std::env::temp_dir().join(format!("opensidian-filehist-wire-data-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(root.join(".obsidian")).unwrap();
+        fs::write(root.join(".obsidian/file-recovery.json"), r#"{"intervalMinutes":0,"keepDays":7}"#).unwrap();
+        HIST_TEST_DATA.with(|d| *d.borrow_mut() = Some(data.clone()));
+        FILEHIST.reset();
+        let rows = |p: &str| FILEHIST.with(&root, &hist_locate, |h| filehist::visible_versions(&h.store, p).len()).unwrap();
+        let mut ix = Index::build(&root);
+        create_note_in(&root, &mut ix, "sub/N", "one").unwrap();
+        write_note_in(&root, &mut ix, "sub/N", "two").unwrap();
+        assert_eq!(rows("sub/N.md"), 2);
+        // external edit through the watcher path
+        fs::write(root.join("sub/N.md"), "three").unwrap();
+        hist_external(&root, &watcher::Change { modified: vec!["sub/N".into()], ..Default::default() });
+        assert_eq!(rows("sub/N.md"), 3);
+        // rename: old path keeps its rows, the new one has none (A11)
+        move_note_in(&root, &mut ix, "sub/N", "sub/M").unwrap();
+        assert_eq!(rows("sub/N.md"), 3);
+        assert_eq!(rows("sub/M.md"), 0);
+        // delete: no new row; the file stays listed (A9)
+        delete_note_in(&root, &mut ix, "sub/M").unwrap();
+        assert_eq!(rows("sub/M.md"), 0);
+        let files = FILEHIST.with(&root, &hist_locate, |h| filehist::visible_files(&h.store)).unwrap();
+        assert_eq!(files, vec!["sub/N.md".to_string()]);
+        // the diff of the newest row is against the next older one (A12)
+        let d = FILEHIST
+            .with(&root, &hist_locate, |h| {
+                let s = filehist::visible_versions(&h.store, "sub/N.md")[0].seq;
+                filehist::diff_prev(&h.store, s).unwrap()
+            })
+            .unwrap();
+        assert_eq!(d.iter().map(|l| (l.op, l.text.as_str())).collect::<Vec<_>>(), [("del", "two"), ("ins", "three")]);
+        // Clear history (A19)
+        FILEHIST.with(&root, &hist_locate, |h| h.clear().unwrap()).unwrap();
+        assert!(FILEHIST.with(&root, &hist_locate, |h| filehist::visible_files(&h.store)).unwrap().is_empty());
+        HIST_TEST_DATA.with(|d| *d.borrow_mut() = None);
+        FILEHIST.reset();
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&data);
     }
 
     /* goal insdate REQ-3/REQ-4: templates.json is read per key, never written. */
@@ -6710,6 +13485,7 @@ mod tests {
     /// W5 + audit #5: a write that FAILS must leave the previous layout
     /// byte-identical. The failure is forced by a symlinked `.obsidian`: the
     /// no-follow walk refuses it, so the layout it points at is never touched.
+    #[cfg(unix)]
     #[test]
     fn w5_a_failed_layout_write_leaves_the_old_file_intact() {
         use std::os::unix::fs::symlink;
@@ -6730,6 +13506,7 @@ mod tests {
     /// W5 + audit #2: a leftover `workspace.json.tmp` (the old fixed temp name,
     /// e.g. from a crash, or PLANTED as a symlink) neither blocks the next
     /// write nor is followed: the temp name is random and O_EXCL.
+    #[cfg(unix)]
     #[test]
     fn w5_a_stale_temp_from_a_crash_is_replaced_not_obeyed() {
         use std::os::unix::fs::symlink;
@@ -7093,6 +13870,30 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// issue #178: each unlinked-mention row carries ITS hit inside the trimmed pane text (UTF-16), so
+    /// row 2 of "Fooz one, then Fooz two" marks the 2nd Fooz and "[[Fooz]] and Fooz" marks the plain one
+    #[test]
+    fn unlinked_mention_rows_mark_their_own_occurrence() {
+        let root = tmp_vault("um178");
+        fs::write(root.join("Fooz.md"), "# f").unwrap();
+        fs::write(root.join("U1.md"), "[[Fooz]] and Fooz").unwrap();
+        fs::write(root.join("U2.md"), "   Fooz one, then Fooz two").unwrap();
+        fs::write(root.join("U3.md"), "äé fooz").unwrap();
+        let ix = Index::build(&root);
+        let mut got: Vec<_> = unlinked_in(&ix, "Fooz")
+            .into_iter()
+            .map(|m| {
+                let u: Vec<u16> = m.text.encode_utf16().collect();
+                let a = m.mcol.unwrap() as usize;
+                (m.note, m.mcol.unwrap(), String::from_utf16(&u[a..a + m.mlen as usize]).unwrap())
+            })
+            .collect();
+        got.sort();
+        let w = |n: &str, c: u32, s: &str| (n.to_string(), c, s.to_string());
+        assert_eq!(got, [w("U1", 13, "Fooz"), w("U2", 0, "Fooz"), w("U2", 15, "Fooz"), w("U3", 3, "fooz")]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// perfhunt P7: the parallel read in Index::build (above its 256-note
     /// threshold) yields the same names, contents, links and backlinks as a
     /// serial read of the same files — including an unreadable note (empty).
@@ -7238,6 +14039,20 @@ mod tests {
     }
 
     #[test]
+    fn render_math_spans_for_the_math_renderer() {
+        // #185: the m185 stock fixture. $..$ -> span.math-inline, $$..$$ -> span.math-display (TeX
+        // escaped as text; ui/mathview.js typesets them); "$ a$", "\$5" and code stay text
+        let h = render_with("Inline $e^{i\\pi}+1=0$ and $ a$ and \\$5 and `$x$`.\n\n$$\n\\int_0^1 x^2\\,dx = \\frac13\n$$\n", &[], &[], true);
+        assert!(h.contains(r#"<span class="math math-inline">e^{i\pi}+1=0</span>"#), "{h}");
+        assert!(h.contains(r#"<span class="math math-display">"#) && h.contains(r"\frac13"), "{h}");
+        assert!(h.contains("and $ a$ and $5 and <code>$x$</code>"), "{h}");
+        assert_eq!(h.matches("class=\"math ").count(), 2, "{h}");
+        // hostile TeX is escaped text inside the span, never markup
+        let x = render_with("$<img src=x onerror=alert(1)>$", &[], &[], true);
+        assert!(!x.contains("<img") && x.contains("&lt;img"), "{x}");
+    }
+
+    #[test]
     fn render_marks_unresolved() {
         let notes = vec!["Ideas".to_string(), "sub/Nested".to_string()];
         let h = render_md("[[Ideas]] [[Nested]] [[Nope]]", &notes);
@@ -7301,6 +14116,7 @@ mod tests {
     /// renderers resolve against, so anything wrongly in it is a URL the
     /// webview will ask for: hidden dirs, symlinks and non-image extensions
     /// must stay out, and the extension set must match the byte server's.
+    #[cfg(unix)]
     #[test]
     fn index_lists_vault_images_only() {
         use std::os::unix::fs::symlink;
@@ -7328,7 +14144,7 @@ mod tests {
         }
         symlink(outside.join("secret.png"), root.join("link.png")).unwrap();
         let ix = Index::build(&root);
-        assert_eq!(ix.images(), ["UP.JPG", "pic.png", "sub/nested.webp"], "{:?}", ix.images());
+        assert_eq!(ix.images(), ["UP.JPG", "doc.svg", "pic.png", "sub/nested.webp"], "{:?}", ix.images());
         assert_eq!(ix.names(), ["A"], "images must never become notes");
         let _ = fs::remove_dir_all(&outside);
     }
@@ -7349,7 +14165,7 @@ mod tests {
             let h = render_with(md, &[], ix.images(), true);
             let i = h.find("src=\"").unwrap_or_else(|| panic!("no img for {md}: {h}")) + 5;
             let url = h[i..].split('"').next().unwrap();
-            let target = url.strip_prefix(&format!("{IMG_SCHEME}://localhost/")).expect(url);
+            let target = url.strip_prefix(&custom_scheme_url(IMG_SCHEME, "")).expect(url);
             // exactly the path the protocol handler passes to serve_image
             let (mime, bytes) = serve_image(&root, target).unwrap_or_else(|| panic!("{md} -> {url} served nothing"));
             assert_eq!(bytes, png, "{md}");
@@ -7374,12 +14190,12 @@ mod tests {
         let rmd = |c: &str| render_with(c, &[], &imgs, false);
         // R29.2 relative path, alt preserved and escaped
         let h = rmd("![a pic](pic.png)");
-        assert_eq!(src(&h), format!("{IMG_SCHEME}://localhost/pic.png"), "{h}");
+        assert_eq!(src(&h), custom_scheme_url(IMG_SCHEME, "pic.png"), "{h}");
         assert!(h.contains(r#"alt="a pic""#), "{h}");
         // subfolder: full path AND bare basename resolve to the same file
         let full = rmd("![](sub/nested.png)");
         let bare = rmd("![](nested.png)");
-        assert_eq!(src(&full), format!("{IMG_SCHEME}://localhost/sub/nested.png"), "{full}");
+        assert_eq!(src(&full), custom_scheme_url(IMG_SCHEME, "sub/nested.png"), "{full}");
         assert_eq!(src(&bare), src(&full), "basename must resolve like the path");
         // R29.1: the wikilink embed form agrees with the markdown form, exactly
         assert_eq!(src(&rmd("![[pic.png]]")), src(&rmd("![](pic.png)")));
@@ -7387,7 +14203,7 @@ mod tests {
         assert!(!rmd("![[pic.png]]").contains('!'), "bang leaked as text");
         // R29.3: %20 resolves and comes back percent-ENCODED in the url
         let h = rmd("![](my%20pic.png)");
-        assert_eq!(src(&h), format!("{IMG_SCHEME}://localhost/my%20pic.png"), "{h}");
+        assert_eq!(src(&h), custom_scheme_url(IMG_SCHEME, "my%20pic.png"), "{h}");
         // R29.3 second half: a RAW space is not an image at all (pulldown), text
         let h = rmd("![](my pic.png)");
         assert!(!h.contains("<img") && h.contains("![](my pic.png)"), "{h}");
@@ -7510,11 +14326,153 @@ mod tests {
         let h = render_with(r#"https://e.example/"><script>"#, &[], &[], true);
         assert!(!h.contains("<script>"), "{h}");
     }
+    /* #144 toggle 3: "any new network feature must go through the same choke point", as a test.
+       (a) a network constructor appears ONLY in the three allow-listed functions; (b) each of
+       those is reached only through a caller that asks net_allowed first. */
+    #[test]
+    fn every_outbound_path_goes_through_the_choke_point() {
+        // production code only: drop every top-level `#[cfg(test)] mod x { … }` block (and `mod x;` lines)
+        fn code(s: &str) -> String {
+            let (mut out, mut skip, mut prev_test) = (String::new(), false, false);
+            for l in s.lines() {
+                if skip {
+                    if l == "}" {
+                        skip = false;
+                    }
+                } else if prev_test && (l.starts_with("mod ") || l.starts_with("pub mod ")) {
+                    skip = !l.trim_end().ends_with(';');
+                } else if l.trim() != "#[cfg(test)]" {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                prev_test = l.trim() == "#[cfg(test)]";
+            }
+            out
+        }
+        fn body<'a>(s: &'a str, head: &str) -> &'a str {
+            let a = s.find(head).unwrap_or_else(|| panic!("{head} not found"));
+            let e = s[a..].find("\n}\n").map(|e| a + e).unwrap_or(s.len());
+            &s[a..e]
+        }
+        // WinHttpConnect: the Windows client (http_win.rs), reached only from plugin_store::http_get
+        let net = ["soup::Session::", "TcpStream::connect", "TcpListener::bind", "UdpSocket::", "WinHttpConnect("];
+        // agent-core: the Agent's platform client (agentchat/net.rs `impl Transport for Os`, every cfg variant,
+        // each starting with `pre(req)?` = crate::net_allowed + check) and its WinHTTP half (http_win::agent_send,
+        // which asks net_allowed itself before its session); both pinned by the asserts at the end
+        let allowed = [("plugin_store.rs", "pub fn http_get("), ("pdfexport.rs", "pub fn fetch_remote("), ("http_win.rs", "pub fn get("), ("http_win.rs", "fn get_by("), ("desk_http.rs", "fn connect("), ("desk_net.rs", "fn listen("), ("http_win.rs", "pub fn agent_send("), ("agentchat/net.rs", "impl Transport for Os {"), ("mcp/server.rs", "fn listen(bind: IpAddr, port: Option<u16>)"), ("mcp/server.rs", "fn close_tcp(l: Listening) {")];
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+        let mut files = 0;
+        // src/*.rs and the module directories under src/ (agentchat/…), named "dir/file.rs"
+        let mut ents: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for ent in fs::read_dir(dir).unwrap().flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if ent.path().is_dir() {
+                for sub in fs::read_dir(ent.path()).unwrap().flatten() {
+                    ents.push((format!("{name}/{}", sub.file_name().to_string_lossy()), sub.path()));
+                }
+            } else {
+                ents.push((name, ent.path()));
+            }
+        }
+        assert!(ents.iter().any(|(n, _)| n == "agentchat/net.rs"), "the scan does not reach agentchat/net.rs");
+        for (name, path) in ents {
+            if !name.ends_with(".rs") {
+                continue;
+            }
+            files += 1;
+            let c = code(&fs::read_to_string(&path).unwrap());
+            // the byte ranges of the allow-listed function bodies in this file
+            let ok: Vec<(usize, usize)> = allowed
+                .iter()
+                .filter(|(f, _)| *f == name)
+                .flat_map(|(_, h)| c.match_indices(h).map(|(a, _)| (a, c[a..].find("\n}\n").map(|e| a + e).unwrap_or(c.len()))).collect::<Vec<_>>())
+                .collect();
+            let mut at = 0;
+            for l in c.lines() {
+                let t = l.trim_start();
+                let comment = t.starts_with("//") || t.starts_with('*') || t.starts_with("/*");
+                if !comment && net.iter().any(|n| l.contains(n)) {
+                    assert!(ok.iter().any(|(a, e)| (*a..*e).contains(&at)), "{name}: a network constructor outside the choke-point functions: {l}");
+                }
+                at += l.len() + 1;
+            }
+        }
+        assert!(files > 20, "the source scan found {files} files");
+        // plugin_store::http_get (every cfg variant) asks before it builds a session
+        let ps = code(include_str!("plugin_store.rs"));
+        assert!(ps.matches("pub fn http_get(").count() >= 1);
+        for (a, _) in ps.match_indices("pub fn http_get(") {
+            let b = &ps[a..a + ps[a..].find("\n}\n").unwrap()];
+            let chk = b.find("crate::net_allowed(what)?").expect("http_get without the choke point");
+            if let Some(s) = b.find("Session::new") {
+                assert!(chk < s, "http_get builds its session before the check");
+            }
+        }
+        // the other two are reached only from their commands, which ask first
+        let m = code(include_str!("main.rs"));
+        for (call, cmd) in [("desk_http::request(", "async fn desk_http_request("), ("desk_net::listen_trusted(", "fn desk_net_listen(")] {
+            let b = body(&m, cmd);
+            let at = b.find(call).unwrap_or_else(|| panic!("{cmd} does not call {call}"));
+            assert!(b[..at].contains("net_allowed("), "{cmd} calls {call} before net_allowed");
+            assert!(b[..at].contains("plugin_net_allowed("), "{cmd} calls {call} before plugin_net_allowed (#144 toggle 2)");
+            assert_eq!(m.matches(call).count(), 1, "{call} has another caller in main.rs");
+        }
+        for ent in fs::read_dir(dir).unwrap().flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.ends_with(".rs") && name != "main.rs" && name != "desk_http.rs" && name != "desk_net.rs" {
+                let c = code(&fs::read_to_string(ent.path()).unwrap());
+                assert!(!c.contains("desk_http::request(") && !c.contains("listen_trusted("), "{name} reaches a plugin network path directly");
+            }
+        }
+        // agent-core: every Agent request asks the choke point before a session or socket exists
+        let an = code(include_str!("agentchat/net.rs"));
+        let pre = body(&an, "fn pre(req: &Req)");
+        assert!(pre.find("crate::net_allowed(WHAT)").expect("agentchat::net::pre without net_allowed") < pre.find("check(&req.url)").expect("pre without check"));
+        let os: Vec<usize> = an.match_indices("impl Transport for Os {").map(|(a, _)| a).collect();
+        assert!(os.len() >= 3, "the Agent's platform clients moved ({})", os.len());
+        for a in os {
+            let b = &an[a..a + an[a..].find("\n}\n").unwrap()];
+            let p = b.find("pre(req)?").expect("an Agent platform client without pre(req)?");
+            for n in ["Session::new", "agent_send(", "Command::new"] {
+                if let Some(s) = b.find(n) {
+                    assert!(p < s, "an Agent platform client reaches {n} before pre(req)?");
+                }
+            }
+        }
+        // MCP agent access (mcp/server.rs, pre-existing, visible since the scan reaches module dirs): an
+        // INBOUND listener, not an outbound request. listen() is reached only from apply_tcp, which opens
+        // it only with TCP on + a token stored (non-loopback only with the network option); close_tcp's
+        // one connect is the loopback self-wake of its own accept loop (a.wake), nothing remote
+        let ms = code(include_str!("mcp/server.rs"));
+        assert_eq!(ms.matches("listen(bind, tcp.port)").count(), 1, "mcp/server.rs listen() has another caller");
+        let at = body(&ms, "fn apply_tcp(");
+        let w = at.find("let want = tcp.on && !tcp.token.is_empty();").expect("apply_tcp without the TCP-on + token gate");
+        let ret = at.find("if !want {").expect("apply_tcp without the !want return");
+        assert!(w < ret && ret < at.find("listen(bind, tcp.port)").expect("apply_tcp does not open the listener"), "apply_tcp opens the listener before its gate");
+        let ct = body(&ms, "fn close_tcp(l: Listening) {");
+        assert_eq!(ct.matches("connect").count(), 1, "close_tcp connects more than the self-wake");
+        assert!(ct.contains("TcpStream::connect_timeout(&a.wake,"), "close_tcp connects somewhere other than its own wake address");
+        let hw = code(include_str!("http_win.rs"));
+        let ag = &hw[hw.find("pub fn agent_send(").expect("http_win::agent_send moved")..];
+        let ag = &ag[..ag.find("\n}\n").unwrap()];
+        assert!(ag.find("crate::net_allowed(what)").expect("agent_send without net_allowed") < ag.find("session(what)").expect("agent_send without its session"));
+        for ent in fs::read_dir(dir).unwrap().flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.ends_with(".rs") && name != "http_win.rs" {
+                assert!(!code(&fs::read_to_string(ent.path()).unwrap()).contains("agent_send("), "{name} reaches http_win::agent_send directly");
+            }
+        }
+        // the browser: open_external confirms while offline, desk_shell refuses plugin URL opens
+        assert!(body(&m, "async fn open_external(").contains("net_allowed("));
+        let sh = body(&m, "async fn desk_shell(");
+        assert!(sh.find("net_allowed(").unwrap() < sh.find("shell_open(").unwrap());
+    }
+
     #[test]
     fn open_external_rejects_non_http() {
         for u in ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "vbscript:x", "../x", "#h", "", "ftp://a.b"] {
             assert!(check_external(u).is_err(), "accepted {u}");
-            assert!(open_external(u.to_string()).is_err(), "command accepted {u}");
+            assert!(open_external_now(u.to_string()).is_err(), "command accepted {u}");
         }
         for u in ["https://example.com", "http://a.b/c", "mailto:x@y.z", "HTTPS://A.B"] {
             assert!(check_external(u).is_ok(), "rejected {u}");
@@ -7554,8 +14512,8 @@ mod tests {
                 "reading={reading}: want R29.4's banner for each remote image: {h}"
             );
             assert!(
-                h.contains("\u{201c}remote image\u{201d} could not be found."),
-                "reading={reading}: the banner is not R29.4's wording: {h}"
+                h.contains("\u{201c}remote image\u{201d} was blocked.") && !h.contains("could not be found"),
+                "reading={reading}: a remote image is BLOCKED, not missing (PR #193 review): {h}"
             );
             // S4/extlink is NOT affected: the same url is still a working link.
             let l = render_with("[text](https://example.com/x.png)", &[], &[], reading);
@@ -7569,6 +14527,710 @@ mod tests {
         let f = render_with("![d](file:///etc/passwd)", &[], &[], true);
         assert!(!f.contains("imgmiss") && !f.contains("<img"), "file:// image changed shape: {f}");
         assert!(f.contains("![d](file:///etc/passwd)"), "file:// image is no longer literal text: {f}");
+    }
+
+    /// #144 toggle 1 (Load external resources), layer 1. Off (the default, every
+    /// test above): R29.10 unchanged plus the banner names the toggle. On: an https
+    /// target mints ONE element carrying the URL (img / audio / video by extension),
+    /// http:// stays a banner, and a link / a non-http scheme is unaffected.
+    #[test]
+    fn remote_media_toggle_mints_https_only_when_on() {
+        let md = "![a](https://example.com/x.png)\n\n![b](http://example.com/y.png)\n\n\
+                  ![c](https://example.com/s.mp3)\n\n![d](https://example.com/v.mp4?t=1)\n";
+        for reading in [true, false] {
+            let off = render_with(md, &[], &[], reading);
+            assert!(!off.contains("example.com"), "reading={reading}: off leaked the host: {off}");
+            assert_eq!(off.matches("data-sec=\"remoteMedia\"").count(), 4, "{off}");
+            assert!(off.contains("Load external resources is off"), "off banner does not name the toggle: {off}");
+            // PR #193 review: the target was refused on purpose — say so, never "could not be found"
+            assert_eq!(off.matches("\u{201c}remote image\u{201d} was blocked.").count(), 4, "{off}");
+            assert!(!off.contains("could not be found"), "off banner calls a blocked image missing: {off}");
+            let on = security::with_remote(true, || render_with(md, &[], &[], reading));
+            assert!(on.contains("\u{201c}remote image\u{201d} was blocked.") && !on.contains("could not be found"), "{on}");
+            assert!(on.contains(r#"<img class="rimg" src="https://example.com/x.png" alt="a" loading="lazy" referrerpolicy="no-referrer">"#), "{on}");
+            assert!(on.contains(r#"<audio class="rmedia" controls preload="none" src="https://example.com/s.mp3""#), "{on}");
+            assert!(on.contains(r#"<video class="rmedia" controls preload="none" src="https://example.com/v.mp4?t=1""#), "{on}");
+            assert!(!on.contains("http://example.com"), "http:// minted or leaked: {on}");
+            assert_eq!(on.matches("only https:// addresses load").count(), 1, "{on}");
+        }
+        // an attribute break-out in the URL is escaped, never a second attribute
+        let h = security::with_remote(true, || render_with("![x](https://e.x/a\"onerror=\"x.png)", &[], &[], true));
+        assert!(!h.contains("\"onerror="), "{h}");
+        // other schemes are S1's business either way
+        let f = security::with_remote(true, || render_with("![d](file:///etc/passwd)", &[], &[], true));
+        assert!(!f.contains("<img") && !f.contains("data-sec"), "{f}");
+    }
+
+    /// #144 toggle 4 (Render media). On (default, every test above): unchanged. Off: each
+    /// resolved image / PDF / audio embed — both syntaxes, both renderers — is ONE placeholder
+    /// naming the file and the toggle, with no opensidian-img: URL, no data-pdf, no audio span;
+    /// an unresolved target keeps R29.4's banner (off reveals nothing a typo would not).
+    /// And the backend refusals sit FIRST in media_read, pdf_info and the scheme handler.
+    #[test]
+    fn vault_media_toggle_paints_placeholders_and_refuses_first() {
+        let imgs = vec!["pic.png".to_string(), "sub/doc.pdf".to_string()];
+        let md = "![[pic.png]]\n\n![x](sub/doc.pdf#page=2)\n\n![[rec.mp3]]\n\n![](a%20b.webm)\n\n![[gone.png]]\n";
+        for reading in [true, false] {
+            let on = render_with(md, &[], &imgs, reading);
+            assert!(on.contains(&custom_scheme_url(IMG_SCHEME, "pic.png")) && on.contains("data-pdf=\"sub/doc.pdf\""), "{on}");
+            assert!(!on.contains("vaultMedia"), "{on}");
+            let off = security::with_media(false, || render_with(md, &[], &imgs, reading));
+            assert!(!off.contains(IMG_SCHEME) && !off.contains("data-pdf") && !off.contains("audio-embed"), "reading={reading}: {off}");
+            assert_eq!(off.matches("data-sec=\"vaultMedia\"").count(), 4, "{off}");
+            for n in ["pic.png \u{2014} ", "doc.pdf \u{2014} ", "rec.mp3 \u{2014} ", "a b.webm \u{2014} "] {
+                assert!(off.contains(n), "{n} missing: {off}");
+            }
+            assert!(!off.contains("sub/doc.pdf"), "the folder path reached the DOM: {off}");
+            assert_eq!(off.matches("media rendering is off").count(), 4, "{off}");
+            assert!(off.contains("(Settings › Security › Render media)"), "{off}");
+            assert!(off.contains("\u{201c}gone.png\u{201d} could not be found."), "{off}");
+        }
+        // a name is escaped, never markup
+        let h = security::with_media(false, || audio_html("<b>x.mp3", ""));
+        assert!(!h.contains("<b>") && h.contains("&lt;b&gt;x.mp3"), "{h}");
+        // refusal first: before the vault is resolved / a byte read / the worker queued
+        let src = include_str!("main.rs");
+        for (head, ask) in [
+            ("fn media_read(", "media_allowed(\"media_read\")?"),
+            ("async fn pdf_info(", "media_allowed(\"pdf_info\")?"),
+            (".register_asynchronous_uri_scheme_protocol(IMG_SCHEME", "media_allowed(IMG_SCHEME)"),
+        ] {
+            let a = src.find(head).unwrap_or_else(|| panic!("{head}"));
+            let b = &src[a..];
+            let q = b.find(ask).unwrap_or_else(|| panic!("{head} does not ask {ask}"));
+            for later in ["cur_vault(", "pdf::queue", "serve_image("] {
+                if let Some(l) = b.find(later) {
+                    assert!(q < l, "{head}: {later} runs before the toggle 4 check");
+                }
+            }
+        }
+    }
+
+    /// #281: the boot theme decision is on <html> before the first paint
+    #[test]
+    fn theme_init_js_puts_the_boot_theme_on_html() {
+        let d = theme_init_js_os(Some("dark"), "");
+        assert!(d.contains("var s=\"dark\",o=null;"), "{d}");
+        let l = theme_init_js_os(Some("light"), "");
+        assert!(l.contains("var s=\"light\",o=null;"), "{l}");
+        // no stored choice -> the system signal decides, exactly as bootTheme()/systemTheme()
+        let n = theme_init_js_os(None, "");
+        assert!(n.contains("var s=null,o=null;"), "{n}");
+        assert!(n.contains("matchMedia(\"(prefers-color-scheme: dark)\").matches?\"dark\":\"light\""), "{n}");
+        for js in [&d, &l, &n] {
+            assert!(js.contains("document.documentElement.setAttribute(\"data-theme\",t)"), "{js}");
+            assert!(js.starts_with("(function(){") && js.ends_with("})();"), "not one self-contained statement: {js}");
+            assert!(!js.contains("document.body"), "body does not exist at document start: {js}");
+        }
+    }
+
+    /// t2fix-b links: the compositor flag is a closed set on <html>, no script when unknown, and it is
+    /// added at creation (before build), so it is there before ui/boot.js reads it
+    #[test]
+    fn comp_init_js_marks_html_before_boot_js() {
+        assert_eq!(comp_init_js(Some(false)), "document.documentElement.setAttribute(\"data-oscomp\",\"0\");");
+        assert_eq!(comp_init_js(Some(true)), "document.documentElement.setAttribute(\"data-oscomp\",\"1\");");
+        assert_eq!(comp_init_js(None), "");
+        let src = include_str!("main.rs");
+        let a = src.find("fn page_window(").expect("page_window");
+        let pw = &src[a..a + src[a..].find("\n}\n").expect("end")];
+        let init = pw.find(concat!("comp_init_js(screen_", "composited())")).expect("no compositor init script at creation");
+        assert!(init < pw.find(".build()?").expect("build"), "the compositor init script is added after the window is built");
+        assert!(include_str!("../../ui/boot.js").contains("de.getAttribute(\"data-oscomp\") !== \"0\""), "boot.js does not read it");
+    }
+
+    /// #281 negative: junk / hostile stored values never reach the script text (closed set)
+    #[test]
+    fn theme_init_js_ignores_non_mode_values() {
+        let none = theme_init_js_os(None, "");
+        for junk in ["", "Dark", "LIGHT", "system", "\"};alert(1);//", "</script><script>x()</script>", "light ", " dark"] {
+            let js = theme_init_js_os(Some(junk), "");
+            assert_eq!(js, none, "stored {junk:?} was not treated as 'no choice'");
+            // the equality above is the guarantee; this names a leak directly. Skip values that
+            // are already text of the no-choice script (" dark" is in "prefers-color-scheme: dark").
+            assert!(junk.is_empty() || none.contains(junk) || !js.contains(junk), "stored {junk:?} leaked into the init script");
+            // #643: the same closed set for the OS answer
+            assert_eq!(theme_init_js_os(None, junk), none, "os {junk:?} was not treated as 'no OS answer'");
+        }
+    }
+
+    /// #643: boot precedence — an explicit stored mode wins, then the OS answer the backend read
+    /// (oscolor.rs, the Linux portal), then the webview media query; the OS value is published
+    /// as window.__OS_SCHEME for ui/main.js
+    #[test]
+    fn theme_init_js_os_answer_sits_between_stored_and_media_query() {
+        let od = theme_init_js_os(None, "dark");
+        assert!(od.contains("var s=null,o=\"dark\";") && od.contains("window.__OS_SCHEME=o;"), "{od}");
+        assert!(od.contains("var t=s||o||(window.matchMedia"), "precedence is not stored > os > media query: {od}");
+        assert!(theme_init_js_os(None, "light").contains("o=\"light\""));
+        let explicit = theme_init_js_os(Some("light"), "dark");
+        assert!(explicit.contains("var s=\"light\",o=\"dark\";") && explicit.contains("var t=s||o"), "{explicit}");
+        // set_theme accepts the explicit return to adapt, get_theme reads it as no choice
+        let src = include_str!("main.rs");
+        let st = &src[src.find(concat!("fn set_", "theme(app: tauri::AppHandle, theme: String)")).expect("set_theme")..];
+        assert!(st[..st.find("\n}\n").unwrap()].contains("theme != \"system\""), "set_theme refuses \"system\"");
+        let gt = &src[src.find(concat!("fn get_", "theme() -> Option<String>")).expect("get_theme")..];
+        assert!(gt[..gt.find("\n}\n").unwrap()].contains("Some(t @ (\"dark\" | \"light\"))"), "get_theme no longer a closed set");
+        // the portal is read in setup BEFORE the first window, so the init script carries it
+        let su = &src[src.find(concat!(".setup(move ", "|app| {")).expect("setup")..];
+        let i = su.find(concat!("oscolor::", "init(app.handle())")).expect("oscolor::init not called in setup");
+        assert!(i < su.find("page_window(app.handle(), wc)").expect("page_window"), "oscolor::init runs after the first window");
+    }
+
+    /// #281 startup reveal, the wiring around reveal.rs (whose own tests prove the gate + timer):
+    /// a vault boot starts hidden AND arms the fail-open timer; the UI reveals after the tabs are
+    /// in and BEFORE the community plugins load, unawaited — so a hung plugin cannot hold it.
+    #[test]
+    fn boot_reveal_wiring_fails_open_and_precedes_plugins() {
+        let src = include_str!("main.rs");
+        let m = &src[src.find(concat!("} else if let Some(p) = ", "&init {")).expect("vault-boot branch")..];
+        let m = &m[..m.find("\n    }\n").expect("end")];
+        assert!(m.contains("wc.visible = false;") && m.contains("BOOT_GATE.arm();"), "a vault boot window is not created hidden + armed");
+        assert!(src.contains(concat!("reveal::arm_fallback(&BOOT_GATE, reveal::", "FALLBACK,")), "no fail-open timer armed in setup");
+        let wr = &src[src.find("fn winsize_restore(").expect("winsize_restore")..];
+        let wr = &wr[..wr.find("\n}\n").expect("end")];
+        assert!(!wr.contains(concat!("w.sh", "ow()")), "winsize_restore maps the window before the UI is in");
+        let ui = include_str!("../../ui/main.js");
+        let ev = &ui[ui.find("async function enterVault()").expect("enterVault")..];
+        let ev = &ev[..ev.find("\n}\n").expect("end")];
+        let r = ev.find(concat!("inv(\"boot_", "reveal\").catch(")).expect("enterVault never reveals (unawaited)");
+        assert!(!ev[..r].trim_end().ends_with("await"), "the reveal is awaited");
+        let tabs = ev.find("await wsApply(").expect("restore");
+        let plg = ev.find("__osPluginHost.boot(").expect("plugin boot");
+        assert!(tabs < r && r < plg, "reveal must come after the restored tabs and before plugins load");
+        assert!(!ev[..r].contains("__osPluginHost"), "plugin code runs before the reveal");
+        // the boot layout is measured while the window is hidden: a resize (the map at the real
+        // size) must re-measure the #rtoggle rect, or the census keeps the unmapped viewport's rect
+        let rs = &ui[ui.find(concat!("addEventListener(\"re", "size\", () => {")).expect("resize handler")..];
+        let rs = &rs[..rs.find("\n});\n").expect("end")];
+        assert!(rs.contains(concat!("placeRTo", "ggle();")), "resize does not re-measure #rtoggle after the hidden boot");
+    }
+
+    /// #281 progress-based fail open (reveal.rs): the UI reports each boot stage, the page load
+    /// counts as one, so the timer measures a STALL, not a wall-clock deadline
+    #[test]
+    fn boot_progress_wiring_feeds_the_fail_open_timer() {
+        let src = include_str!("main.rs");
+        let f = &src[src.find(concat!("fn boot_", "progress() {")).expect("no boot_progress command")..];
+        assert!(f[..f.find("\n}\n").expect("end")].contains("BOOT_GATE.progress();"), "boot_progress does not feed the gate");
+        assert!(src.contains(concat!("boot_reveal, boot_", "progress, ")), "boot_progress is not registered");
+        let pw = &src[src.find(concat!(".on_page_", "load(|w, p| {")).expect("on_page_load")..];
+        assert!(pw[..200].contains("BOOT_GATE.progress();"), "a page load is not a boot step");
+        // goal ftree-fast: an armed boot window is mapped when its page starts loading (once)
+        let st = &pw[pw.find("PageLoadEvent::Started").expect("Started")..];
+        let st = &st[..st.find("audiorec::page_started(").expect("page_started")];
+        assert!(st.contains("BOOT_GATE.armed()") && st.contains(concat!("reveal::ready(&BOOT_", "GATE, |why| boot_show(&app, why))")), "the boot window is not shown at page start");
+        let ui = include_str!("../../ui/main.js");
+        assert!(ui.contains(concat!("invoke(\"boot_", "progress\").catch(")), "the UI never reports progress (unawaited)");
+        let ev = &ui[ui.find("async function enterVault()").expect("enterVault")..];
+        let ev = &ev[..ev.find("\n}\n").expect("end")];
+        let r = ev.find(concat!("inv(\"boot_", "reveal\")")).expect("reveal");
+        assert!(ev[..r].matches("bootStep();").count() >= 4, "enterVault reports too few boot stages before the reveal");
+    }
+
+    /// #281: page_window adds the theme init script at creation, from the stored choice
+    #[test]
+    fn page_window_adds_theme_init_before_build() {
+        let src = include_str!("main.rs");
+        let a = src.find("fn page_window(").expect("page_window");
+        let pw = &src[a..a + src[a..].find("\n}\n").expect("end")];
+        let init = pw.find(concat!("initialization_script(&theme_init_", "js(get_theme().as_deref()))")).expect("no theme init script at creation");
+        assert!(init < pw.find(".build()?").expect("build"), "the theme init script is added after the window is built");
+    }
+
+    /// #439 window corners: the Linux window is created transparent (before build), win_rect
+    /// carries the GDK state, the row's control and its write are wired, and the CSS only acts
+    /// under html.os-wcomp (composited screen) and Round is only the radius (html.os-wround)
+    #[test]
+    fn window_corners_are_wired_end_to_end() {
+        let src = include_str!("main.rs");
+        let a = src.find("fn page_window(").expect("page_window");
+        let pw = &src[a..a + src[a..].find("\n}\n").expect("end")];
+        let t = pw.find(concat!("#[cfg(target_os = \"linux\")]\n    let b = b.", "transparent(true);")).expect("the Linux window is not created transparent");
+        assert!(t < pw.find(".build()?").expect("build"), "transparency must be set before the window is built");
+        let wr = &src[src.find("fn win_rect(win: tauri::Window, reshape: Option<bool>)").expect("win_rect")..];
+        assert!(wr[..wr.find("\n}\n").unwrap()].contains("win_state(&win)"), "win_rect does not report the window state");
+        let gf = &src[src.find("fn set_font(v: State<Vault>").expect("set_font")..];
+        assert!(gf[..gf.find("\n}\n").unwrap()].contains("themefs::set_window_corners("), "set_font does not route kind corners");
+        let js = include_str!("../../ui/main.js");
+        assert!(js.contains("if (r.key === \"opensidianWindowCorners\") return wcCtl();"), "the row has no live control");
+        assert!(js.contains("inv(\"set_font\", { kind: \"corners\", value: k })"), "a pick is not written");
+        assert!(js.contains("wcLoad(wc);"), "the vault's choice is not loaded on entry");
+        assert!(include_str!("../../ui/census.js").contains("CENSUS.push(() => wcTok());"), "no [wcr:] census");
+        let css = include_str!("../../ui/style.css");
+        for r in ["html.os-wcomp, html.os-wcomp body { background: transparent }", "html.os-wcomp body { clip-path: inset(0 round var(--os-wr, 0px)); will-change: opacity }", ":root { --os-win-radius: 8px }", "html.os-wround { --os-wr: var(--os-win-radius) }"] {
+            assert!(css.contains(r), "style.css lacks {r}");
+        }
+    }
+
+    /// #538 Cursor style: get_fonts carries the setting, set_font routes kind "caret" to the validating
+    /// setter, the row has its live control, the vault's choice is applied on entry, every editor view
+    /// carries the cursor-layer compartment (refreshed by each fresh state), the native caret is hidden
+    /// only on a view that draws one, and the census publishes [cst:]
+    #[test]
+    fn caret_style_is_wired_end_to_end() {
+        let src = include_str!("main.rs");
+        let gf = &src[src.find("fn get_fonts(v: State<Vault>)").expect("get_fonts")..];
+        assert!(gf[..gf.find("\n}\n").unwrap()].contains("m.insert(\"caret\".into(), themefs::caret_style(&root).to_string());"), "get_fonts does not carry the cursor style");
+        let sf = &src[src.find("fn set_font(v: State<Vault>").expect("set_font")..];
+        assert!(sf[..sf.find("\n}\n").unwrap()].contains("if kind == \"caret\" {\n        return themefs::set_caret_style(&root, &value);"), "set_font does not route kind caret");
+        let js = include_str!("../../ui/main.js");
+        assert!(js.contains("if (r.key === \"opensidianCaretStyle\") return csCtl();"), "the row has no live control");
+        assert!(js.contains("inv(\"set_font\", { kind: \"caret\", value: String(n) })"), "a pick is not written");
+        assert!(js.contains("csLoad(cst);"), "the vault's choice is not loaded on entry");
+        let ed = include_str!("../../ui/editor.js");
+        assert!(ed.contains("v._csI = v._ext.length; v._ext.push(Ed.csMountExt());"), "editor views do not carry the cursor-style compartment");
+        assert_eq!(ed.matches("if (v._csI != null) v._ext[v._csI] = Ed.csMountExt();").count() + include_str!("../../ui/editsync.js").matches("if (v._csI != null) v._ext[v._csI] = Ed.csMountExt();").count(), 2, "a fresh state (Ed.setText / EdSync.fresh) drops the current cursor style");
+        assert!(include_str!("../../ui/census.js").contains("CENSUS.push(() => csTok());"), "no [cst:] census");
+        assert!(include_str!("../../ui/style.css").contains(".cm-editor.os-cst .cm-scroller .cm-content.cm-content { caret-color: transparent }"), "the native caret is not hidden under a drawn style");
+    }
+
+    /// R22 fuzz: a context menu taller than the window SCROLLS its rows (style.css .ctxmenu and
+    /// menu.css .menu[data-om]: max-height 100vh + overflow auto). ovfScan must not walk those rows
+    /// (they are scrolled content, not a spill) but must still check the menu BOX against the viewport:
+    /// it is not an OVF_SCROLL entry (that would skip the box too) and nothing `continue`s on it.
+    #[test]
+    fn ovf_scan_treats_scrolling_menus_as_scroll_boxes() {
+        let js = include_str!("../../ui/main.js");
+        assert!(js.contains("const OVF_SCROLLBOX = \".ctxmenu,.menu[data-om]\";"), "no OVF_SCROLLBOX list");
+        let a = js.find("function ovfScan() {").expect("ovfScan");
+        let f = &js[a..a + js[a..].find("\n}\n").expect("end")];
+        assert!(f.contains("const sub = c.matches(OVF_CLIP) || c.matches(OVF_SCROLLBOX) ? 0 : walk(c);"), "ovfScan still walks a scrolling menu's rows");
+        assert!(!f.contains("if (c.matches(OVF_SCROLLBOX)) continue;"), "the menu box itself must stay checked");
+        let sl = &js[js.find("const OVF_SCROLL = ").unwrap()..];
+        assert!(!sl[..sl.find(';').unwrap()].contains("ctxmenu"), "a menu in OVF_SCROLL would skip its own box");
+        let css = include_str!("../../ui/style.css");
+        let c = &css[css.find(".ctxmenu { position: fixed;").expect(".ctxmenu")..];
+        assert!(c[..c.find('}').unwrap()].contains("max-height: 100vh; overflow: hidden auto;"), ".ctxmenu no longer scrolls: OVF_SCROLLBOX would hide a real spill");
+        let mc = include_str!("../../ui/menu.css");
+        let m = &mc[mc.find(".menu[data-om] {").expect(".menu[data-om]")..];
+        assert!(m[..m.find('}').unwrap()].contains("max-height: 100vh; overflow: auto;"), ".menu[data-om] no longer scrolls: OVF_SCROLLBOX would hide a real spill");
+    }
+
+    /// navcaret (perfhunt T2): Back / Forward return the caret to where it was in that history entry, not to 0:0.
+    /// loadActive homes a freshly loaded note at 0:0, so before this every Alt+Left left the caret on the title row
+    /// (box diag on 4a04ed46: Alt+Return, Alt+Left -> [sel:0.0-0.0]; then Down/End/Left never reached a link line
+    /// and perfhunt's Ctrl+Enter had no link to open). Both places that leave an entry record the caret next to
+    /// the scroll snapshot; histGo puts it back after loadActive (no scroll: the view lands on the snapshot).
+    #[test]
+    fn history_nav_restores_the_entry_caret() {
+        let js = include_str!("../../ui/main.js");
+        let co = &js[js.find("const caretOf = g => {").expect("caretOf")..];
+        let co = &co[..co.find('\n').unwrap()];
+        assert!(co.contains("!isLp(t.mode) || !Ed.cm(g)) return null;") && co.contains("Ed.focusPos(g); return p ? [p.l, p.c] : null;"),
+                "caretOf must read the edit view's caret (and nothing for reading / non-note tabs)");
+        let a = js.find("function histPush(g, tab, name) {").expect("histPush");
+        let hp = &js[a..a + js[a..].find("\n}\n").expect("end")];
+        assert!(hp.contains("tab.hist[tab.hpos].s = scrollOf(g); tab.hist[tab.hpos].k = caretOf(g);"), "navigate's histPush no longer keeps the caret of the entry it leaves");
+        let b = js.find("async function histGo(d, from) {").expect("histGo");
+        let hg = &js[b..b + js[b..].find("\n}\n").expect("end")];
+        let rec = hg.find("tab.hist[tab.hpos].k = caretOf(g);").expect("histGo no longer keeps the caret of the entry it leaves");
+        let mv = hg.find("tab.hpos = p;").expect("hpos move");
+        assert!(rec < mv, "the caret must be read BEFORE the entry changes");
+        let ld = hg.find("await loadActive(g);").expect("loadActive");
+        let put = hg.find("if (k) Ed.place(g, k[0], k[1], g === fg() && !typingElsewhere(g));").expect("histGo no longer puts the entry caret back");
+        assert!(put > ld, "the caret must be placed AFTER loadActive (which homes a fresh load at 0:0)");
+        assert!(hg.contains("const k = !tab.kind && isLp(tab.mode) && Ed.cm(g) && tab.hist[p].k;"), "the caret is only restored into an edit view");
+        // Ed.place clamps (Ed.off) and does not scroll unless asked: the snapshot landing stays in charge of the view
+        let ed = include_str!("../../ui/editor.js");
+        let pl = &ed[ed.find("  place(g, l, c, focus, scroll) {").expect("Ed.place")..];
+        assert!(pl[..pl.find("\n  },").unwrap()].contains(": { selection: { anchor: at } });"), "Ed.place without scroll must not scroll");
+        assert!(ed.contains("  off(g, l, c) {                                       // (line,col) -> doc offset, clamped"), "Ed.off must clamp a stale caret");
+    }
+
+    /// themevars (R2): since #642 the tab strip paints --os-deco-strip and the tab dividers are transparent, which
+    /// silenced a theme's own --tab-container-background / --tab-divider-color. A theme (or snippet) that DECLARES
+    /// them in a rule applying to the strip gets them back (body.os-thm-tabbg / .os-thm-tabdiv, set by main.js
+    /// decoThemeVarsCheck from the theme/snippet sheets only, while a vault theme paints); every other theme keeps
+    /// the #642 look. The bundled themes declare them only behind option classes, so their default look is unchanged.
+    #[test]
+    fn theme_declared_tab_strip_vars_win_over_the_deco_strip() {
+        let css = include_str!("../../ui/style.css");
+        let strip = css.find(".tabbar { background-color: var(--os-deco-strip) }").expect("#642 strip rule");
+        let win = css.find(":where(body.os-thm-tabbg) .tabbar { background-color: var(--tab-container-background) }").expect("theme strip rule");
+        assert!(win > strip, "the theme strip rule must come after (and so beat) the deco strip at equal specificity");
+        assert!(css.contains(".tab { background-color: transparent }\n:where(body:not(.os-thm-tabdiv)) .tab { border-inline-end-color: transparent }"),
+                "the #642 divider hiding must be skipped exactly when the theme declares --tab-divider-color");
+        assert!(css.contains("border-inline-end: 2px solid var(--tab-divider-color, var(--bg-ribbon))"), "the .tab divider no longer reads --tab-divider-color");
+        // the classes are set ONLY from theme/snippet sheets that declare the var, ONLY under theme compat
+        let js = include_str!("../../ui/main.js");
+        fn f(js: &'static str, n: &str) -> &'static str { let a = js.find(&format!("function {n}(")).unwrap_or_else(|| panic!("{n}")); &js[a..a + js[a..].find("\n}\n").expect("end")] }
+        let vars = f(js, "decoThemeVars");
+        for w in ["[\"--tab-container-background\", \"os-thm-tabbg\", \".tabbar\"]", "[\"--tab-divider-color\", \"os-thm-tabdiv\", \".tab\"]"] {
+            assert!(vars.contains(w), "decoThemeVars must map {w}");
+        }
+        let chk = f(js, "decoThemeVarsCheck");
+        for w in ["hasAttribute(\"data-vthemecompat\")", "querySelectorAll(\"style#vault-theme, style[data-snip]\")",
+                  "matchMedia(m).matches", "e.closest(s)", "b.classList.toggle(cls, hit)"] {
+            assert!(chk.contains(w), "decoThemeVarsCheck must contain `{w}`");
+        }
+        assert!(!chk.contains("vault-derivdef") && !chk.contains("vault-bridge"), "a derived/bridged value is not a theme declaration");
+        let d = f(js, "decoDecls");
+        assert!(d.contains("r instanceof CSSStyleRule") && d.contains("r.style.getPropertyValue(v).trim()"), "decoDecls must test real declarations");
+        assert!(f(js, "decoFlatWatch").contains("decoThemeVarsCheck();"), "the watcher must re-run the check");
+        assert!(f(js, "placeRToggle").contains("decoThemeVarsCheck();"), "layout changes (mod-top, new strips) must re-run the check");
+        // the bundled themes declare the two only behind option classes (default look = #642)
+        for t in [include_str!("../themes/AnuPpuccin/theme.css"), include_str!("../themes/Minimal/theme.css"),
+                  include_str!("../themes/Solarized/theme.css"), include_str!("../themes/Material Gruvbox/theme.css")] {
+            for (i, _) in t.match_indices("--tab-divider-color:").chain(t.match_indices("--tab-container-background:")) {
+                let sel = &t[t[..i].rfind('}').map_or(0, |p| p + 1)..i];
+                let sel = sel[..sel.rfind('{').expect("rule")].trim();
+                assert!(!["body", ".theme-dark", ".theme-light", "body.theme-dark", "body.theme-light", ":root"].contains(&sel),
+                        "a bundled theme declares a tab strip var at its root ({sel}): its default look would leave #642");
+            }
+        }
+    }
+
+    /// #281: style.css paints the light palette in the BOOT state (html data-theme=light, no
+    /// body mode class yet) and keeps the explicit-class precedence (0,0,1)
+    #[test]
+    fn style_css_light_palette_covers_the_boot_state() {
+        let css = include_str!("../../ui/style.css");
+        let sel = "body:where(.theme-light, :root[data-theme=\"light\"] > :not(.theme-dark)) {";
+        assert_eq!(css.matches(sel).count(), 1, "the light palette block does not cover the boot state");
+        let blk = &css[css.find(sel).unwrap()..];
+        assert!(blk[..blk.find('}').unwrap()].contains("--background-primary: var(--color-base-00, #ffffff);"), "the boot branch is not on the light palette block");
+        // a stored DARK choice on a light desktop: html says dark -> the light branch cannot match
+        assert!(!sel.contains("data-theme=\"dark\""), "{sel}");
+    }
+
+    /// #144 toggle 6: canvas off at creation = an ALL-FRAMES init script added before the
+    /// window is built; each main-frame load records whether its document got the stubs; the
+    /// live half adds / removes only OUR script (never remove_all_scripts: Tauri's IPC init
+    /// lives there too); security_set applies it after the write; the CSP drops blob: workers
+    #[test]
+    fn canvas_stubs_reach_every_frame_before_any_script() {
+        let src = include_str!("main.rs");
+        let body = |head: &str| {
+            let a = src.find(head).unwrap_or_else(|| panic!("{head}"));
+            &src[a..a + src[a..].find("\n}\n").expect("end")]
+        };
+        let pw = body("fn page_window(");
+        let init = pw.find(concat!("initialization_script_for_all_frames(", "security::canvas_script())")).expect("no all-frames canvas script at creation");
+        assert!(init < pw.find(".build()?").expect("build"), "the canvas script is added after the window is built");
+        assert!(pw.contains(concat!("security::PAGE_CANVAS.", "store(cv")), "a page load does not record its canvas state");
+        let lv = body("fn sec_canvas<R: tauri::Runtime>(w:");
+        for k in ["UserContentInjectedFrames::AllFrames", "UserScriptInjectionTime::Start", "ucm.remove_script(&old)", "ucm.add_script(&us)"] {
+            assert!(lv.contains(k), "sec_canvas lacks {k}");
+        }
+        assert!(!lv.contains(concat!("remove_all", "_scripts")), "sec_canvas would drop Tauri's own init scripts");
+        let set = body("async fn security_set(");
+        let c = set.find(concat!("security::canvas_", "change(")).expect("security_set does not apply canvas live");
+        assert!(set.find("cfg_update(").expect("write") < c && set[c..].contains("sec_canvas(&w, add)"));
+        assert!(body("fn page_csp(").contains(concat!("security::csp_", "canvas(")), "no worker-src layer");
+    }
+
+    /// R33 (T2 099 wmframe): tauri's Linux resize inset is switched off on the page window, as the
+    /// first webview hook after build (before sec_clip_gate's press handler, which must stay live)
+    #[test]
+    fn wframe_inset_off_before_other_press_handlers() {
+        let src = include_str!("main.rs");
+        let b = src.find("audiorec::install(&w);").expect("page window");
+        let head = &src[..b];
+        let built = head.rfind(".build()?;").expect("build");
+        assert!(head[built..].contains("wframe_own_inset(&w);"), "inset not switched off right after build");
+        let tail = &src[b..];
+        assert!(tail[..tail.find("Ok(())").expect("end")].contains("sec_clip_gate(&w);"), "clip gate moved");
+        let f = src.find("fn wframe_own_inset(w: &tauri::WebviewWindow) {").expect("fn");
+        let body = &src[f..f + src[f..].find("\n}\n").expect("end")];
+        for s in ["button-press-event", "motion-notify-event", "g_signal_handler_block", "g_signal_handler_unblock", "max()"] {
+            assert!(body.contains(s), "{s}");
+        }
+    }
+
+    /// #144 toggle 5: the webview's enable-webgl is set at window creation from the effective
+    /// value, security_set re-applies it when the effective value moves, and the graph's
+    /// renderer preference names the toggle while it is off
+    #[test]
+    fn webgl_toggle_is_applied_at_creation_and_live() {
+        let src = include_str!("main.rs");
+        let build = src.find("audiorec::install(&w);").expect("page window");
+        let tail = &src[build..];
+        let ok = tail.find("Ok(())").expect("end of the page window fn");
+        assert!(tail[..ok].contains("sec_webgl(&w, security::effective(&cfg_value()).sec.webgl)"), "not set at creation");
+        let set = src.find("async fn security_set(").expect("security_set");
+        let body = &src[set..set + src[set..].find("\n}\n").expect("end")];
+        let w = body.find("security::webgl_change(").expect("security_set does not re-apply WebGL");
+        assert!(body.find("cfg_update(").expect("write") < w, "re-applied before the value is written");
+        assert!(body[w..].contains("sec_webgl(&w, gl)") && body[w..].contains("win.emit(\"security-webgl\", gl)"), "no live webview change / graph event");
+        let pref = src.find("fn graph_renderer_pref()").expect("pref");
+        let pb = &src[pref..pref + src[pref..].find("\n}\n").expect("end")];
+        assert!(pb.contains("security::webgl_off_text()") && pb.contains("Some(\"2d\".to_string())"), "{pb}");
+    }
+
+    /// #144 toggle 10: both plugin program-start commands ask the toggle after the restricted
+    /// check and BEFORE a consent slot is taken (no question queued, no dialog, no lookup)
+    #[test]
+    fn spawn_toggle_refuses_before_any_dialog() {
+        let src = include_str!("main.rs");
+        for (head, ask, admit) in [
+            ("async fn desk_proc_spawn(", "spawn_allowed(\"spawn\", plugin.as_deref())?", "consent::admit()"),
+            ("async fn desk_shell(", "spawn_allowed(&format!(\"shell {}\"", "desk_proc::shell_prepare("),
+        ] {
+            let a = src.find(head).unwrap_or_else(|| panic!("{head}"));
+            let b = &src[a..a + src[a..].find("\n}\n").expect("end")];
+            let q = b.find(ask).unwrap_or_else(|| panic!("{head} does not ask toggle 10"));
+            assert!(b.find("plugins::is_trusted(").expect("restricted check") < q, "{head}: toggle 10 before the restricted check");
+            for later in [admit, "consent::ask(", "net_allowed(", "consent::resolve("] {
+                if let Some(l) = b.find(later) {
+                    assert!(q < l, "{head}: {later} runs before the toggle 10 check");
+                }
+            }
+        }
+        assert_eq!(src.matches(concat!("security::", "spawn_check(")).count(), 1, "toggle 10 has one reader");
+    }
+
+    /// #295 (audit F-8): audio_rec_start decides natively before it builds the recorder webview —
+    /// token, then Microphone off refuses (before any dialog), then the native Kind::Mic consent,
+    /// then the grant (only after a yes), then start_check consumes it; the grant is minted
+    /// nowhere else; the indicator goes on with the recording and off in rec_close
+    #[test]
+    fn mic295_audio_rec_start_asks_natively_before_the_recorder_exists() {
+        let src = include_str!("main.rs");
+        let a = src.find("async fn audio_rec_start(").expect("audio_rec_start");
+        let b = &src[a..a + src[a..].find("\n}\n").expect("end")];
+        let at = |s: &str| b.find(s).unwrap_or_else(|| panic!("audio_rec_start lacks {s}"));
+        let order = [
+            "audiorec::authorized(&parent, &token)?",
+            "security::mic_check(security::mic_effective(&cfg_value())).inspect_err(",
+            "consent::admit()?",
+            concat!("consent::Kind::", "Mic, consent::mic_question(&vault)"),
+            "return Err(audiorec::NO_GRANT.into())",
+            concat!("audiorec::", "grant(&parent,"),
+            "audiorec::start_check(&parent, &token,",
+            "rec_close(&app, &parent);",
+            "tauri::WebviewWindowBuilder::new(",
+            "rec_indicator(&win, true)",
+        ];
+        for w in order.windows(2) {
+            assert!(at(w[0]) < at(w[1]), "audio_rec_start: {} must come before {}", w[0], w[1]);
+        }
+        assert_eq!(src.matches(concat!("audiorec::", "grant(")).count(), 1, "a grant is minted only after the native consent");
+        assert_eq!(src.matches(concat!("consent::Kind::", "Mic")).count(), 1, "one mic question");
+        let rc = src.find("fn rec_close(").expect("rec_close");
+        assert!(src[rc..rc + src[rc..].find("\n}\n").expect("end")].contains("rec_indicator(&w, false)"), "the indicator outlives the recording");
+        assert!(src[src.find("generate_handler![").unwrap()..].contains("security_mic_set,"), "not registered");
+        let ms = src.find("async fn security_mic_set(").expect("security_mic_set");
+        let mb = &src[ms..ms + src[ms..].find("\n}\n").expect("end")];
+        let (w, c) = (mb.find("security::mic_weakens(").expect("weakens"), mb.find(concat!("cfgstore::Op::", "SecurityMic(")).expect("write"));
+        assert!(w < c && mb[w..c].contains("consent::Kind::Security"), "off -> ask written without the native confirm");
+        assert_eq!(src.matches(concat!("cfgstore::Op::", "SecurityMic(")).count(), 1, "one writer of the microphone");
+    }
+
+    /// #295 follow-up, Microphone = always allow: it skips ONLY the per-start question. The token
+    /// check and the off/lockdown refusal come before the branch, the grant / start_check (token +
+    /// setting again) / recorder / indicator after it, outside it: an always-allow start still
+    /// needs the token and still turns the native indicator on. The setting is written only by
+    /// security_mic_set, behind mic_decide (a weakening change needs the native confirm's yes).
+    #[test]
+    fn mic295_always_allow_skips_only_the_question() {
+        let src = include_str!("main.rs");
+        let a = src.find("async fn audio_rec_start(").expect("audio_rec_start");
+        let b = &src[a..a + src[a..].find("\n}\n").expect("end")];
+        let at = |s: &str| b.find(s).unwrap_or_else(|| panic!("audio_rec_start lacks {s}"));
+        let branch = at(concat!("if security::mic_", "asks(security::mic_effective(&cfg_value())) {"));
+        let other = at("} else {\n        eprintln!(\"[audiorec] start: Microphone = always allow");
+        let join = branch + b[branch..].find("\n    }\n").expect("branch end");
+        assert!(at("audiorec::authorized(&parent, &token)?") < branch, "the token check must come before the always branch");
+        assert!(at("security::mic_check(security::mic_effective(&cfg_value())).inspect_err(") < branch, "off / lockdown must refuse before the always branch");
+        assert!(branch < at(concat!("consent::Kind::", "Mic,")) && at(concat!("consent::Kind::", "Mic,")) < other, "the question sits in the ask branch");
+        assert!(other < join, "branch shape");
+        for after in [concat!("audiorec::", "grant(&parent,"), "audiorec::start_check(&parent, &token,", "tauri::WebviewWindowBuilder::new(", "rec_indicator(&win, true)"] {
+            assert!(at(after) > join, "{after} must run for EVERY start (after the always branch), not inside it");
+        }
+        assert!(!b[branch..join].contains("rec_indicator") && !b[branch..join].contains("audiorec::start_check"), "the branch must not hold the token / indicator steps");
+        assert_eq!(b.matches("rec_indicator(&win, true)").count(), 1, "one indicator-on, for every recording");
+        let ms = src.find("async fn security_mic_set(").expect("security_mic_set");
+        let mb = &src[ms..ms + src[ms..].find("\n}\n").expect("end")];
+        let (d, c) = (mb.find("security::mic_decide(stored, m, confirmed)").expect("decide"), mb.find(concat!("cfgstore::Op::", "SecurityMic(")).expect("write"));
+        assert!(d < c && mb[..d].contains("confirmed = consent::ask(") && mb[d..c].contains("else {") && mb[d..c].contains("return Ok("), "the write is not behind mic_decide + the native confirm");
+        assert!(mb.contains("let mut confirmed = false;"), "confirmed must default to NO");
+    }
+
+    /// devaccess: the app page's getUserMedia rejector (ui/main.js) forwards ONLY a rebuilt
+    /// { video } request to the native gate (devperm::decide); anything carrying audio, or with no
+    /// video, is still refused in the page. The audio key is never copied into the forwarded object.
+    #[test]
+    fn devacc_page_forwards_only_video_to_the_native_gate() {
+        let ui = include_str!("../../ui/main.js");
+        let a = ui.find("const deny = function getUserMedia(c) {").expect("rejector");
+        let body = &ui[a..a + ui[a..].find("\n  };").expect("rejector end")];
+        assert!(body.contains("!c.audio) v = c.video;"), "audio must exclude the forward: {body}");
+        assert!(body.contains("const ask = { video: (typeof v === \"object\" ? v : true) }; return gum(ask);"), "forward must be a rebuilt video-only object");
+        assert_eq!(body.matches("gum(").count(), 1, "one forward only");
+        assert!(!body.contains("gum(c"), "the caller's constraints object must never reach WebKit");
+        assert!(!body.contains("audio:"), "no audio key in the forwarded request");
+        assert!(body.contains("reserved for the Audio recorder core plugin.\", \"NotAllowedError\""), "everything else refused");
+        // both bindings still the rejector, non-writable
+        assert!(ui.contains("Object.defineProperty(md, \"getUserMedia\", { value: deny, writable: false, configurable: false"));
+        assert!(ui.contains("Object.defineProperty(MediaDevices.prototype, \"getUserMedia\", { value: deny, writable: false, configurable: false"));
+    }
+
+    /// devaccess: a Device access row is written only by security_dev_set, behind dev_decide and
+    /// the native Security confirm (confirmed defaults to NO); the setter takes only (field, value),
+    /// nothing page-reported (no plugin id / vault / origin) enters it; one writer of Op::SecurityDev
+    #[test]
+    fn devacc_row_written_only_behind_the_native_confirm() {
+        let src = include_str!("main.rs");
+        assert!(src[src.find("generate_handler![").unwrap()..].contains("security_dev_set,"), "not registered");
+        let ms = src.find("async fn security_dev_set(").expect("security_dev_set");
+        let mb = &src[ms..ms + src[ms..].find("\n}\n").expect("end")];
+        assert!(mb.starts_with("async fn security_dev_set(win: tauri::Window, field: String, value: String) ->"), "the setter must take only the row and the value");
+        let at = |s: &str| mb.find(s).unwrap_or_else(|| panic!("security_dev_set lacks {s}"));
+        assert!(at("security::dev_validate(&field, &value)?") < at("security::mic_weakens(stored, m)"));
+        assert!(at("security::mic_weakens(stored, m)") < at("consent::Kind::Security, consent::security_dev_question(f, m)"));
+        let (d, c) = (at("security::dev_decide(stored, m, confirmed)"), at(concat!("cfgstore::Op::", "SecurityDev(")));
+        assert!(d < c && mb[d..c].contains("else {") && mb[d..c].contains("return Ok("), "the write is not behind dev_decide");
+        assert!(mb.contains("let mut confirmed = false;"), "confirmed must default to NO");
+        for page in ["plugin", "vault", "origin"] {
+            assert!(!mb.contains(page), "security_dev_set must not be keyed by page-reported {page}");
+        }
+        assert_eq!(src.matches(concat!("cfgstore::Op::", "SecurityDev(")).count(), 1, "one writer of the Device access rows");
+    }
+
+    /// #144 toggle 7: the JIT env is applied in main() right after the boot latch, BEFORE the
+    /// spawner starts (it would inherit the old env), the sandbox closes and the Builder makes
+    /// the first webview; one reader of the plan
+    #[test]
+    fn jit_env_is_applied_before_any_child_or_webview() {
+        let src = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+        let m = src.find("\nfn main() {").expect("main");
+        let mb = &src[m..m + src[m..].find("\n}\n").expect("end")];
+        let boot = mb.find("security::boot(&sec_cfg)").expect("boot latch");
+        let jit = mb.find("sec_jit_env(security::effective(&sec_cfg).sec.jit)").expect("jit env in main");
+        assert!(boot < jit, "the JIT env follows the latch");
+        for later in ["spawner::start()", "sandbox::enforce(", "tauri::Builder::default()"] {
+            assert!(jit < mb.find(later).unwrap_or_else(|| panic!("{later}")), "{later} runs before the JIT env");
+        }
+        assert_eq!(src.matches(concat!("security::", "jit_plan(")).count(), 1, "toggle 7 has one reader");
+    }
+
+    /// #144 toggle 11: the engine gate sits in the app scheme's resource hook, right after the
+    /// vfs route and BEFORE the served answer can leave (page_csp / devui), with one reader;
+    /// the loaders name the toggle and check it before window.<lib> is touched
+    #[test]
+    fn engine_switches_gate_the_resource_hook_and_the_loaders() {
+        let src = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+        let w = src.find("fn page_window(").expect("page_window");
+        let wb = &src[w..w + src[w..].find("\n}\n").expect("end")];
+        let hook = wb.find("on_web_resource_request(").expect("resource hook");
+        let gate = wb.find(concat!("security::", "engine_refusal(")).expect("engine gate in the hook");
+        assert!(hook < gate && gate < wb.find("page_csp(&h, res)").expect("page_csp"), "gate before the answer leaves");
+        assert!(wb[gate..].find("engine_off_response(").expect("403") < wb[gate..].find("} else {").expect("else"));
+        assert_eq!(src.matches(concat!("security::", "engine_refusal(")).count(), 1, "toggle 11 has one reader");
+        let js = include_str!("../../ui/plugins/api-functions.js");
+        for (load, f, lib) in [("function loadMathJax()", "mathjax", "window.MathJax ="), ("function loadPrism()", "prism", "window.Prism =")] {
+            let b = &js[js.find(load).expect(load)..];
+            let ask = b.find(&format!("engineOff(\"{f}\")")).unwrap_or_else(|| panic!("{load} does not ask its switch"));
+            assert!(ask < b.find(lib).expect(lib), "{load}: the switch is asked before {lib}");
+        }
+        // #187 (3477e8b, #232) replaced the "not bundled" stub `loadMermaid: () => engineOff("mermaid") || ...`
+        // with the vendored loader: it must still name its switch FIRST, before any fetch, global or
+        // config, and every Mermaid entry (plugin API, __osLibs, the app's renderMermaid) is that one loader
+        let m = js.find("function loadMermaid() {").expect("loadMermaid");
+        let mb = &js[m..m + js[m..].find("\n    }\n").expect("loadMermaid end")];
+        let ask = mb.find("const off = engineOff(\"mermaid\"); if (off) return off;").expect("loadMermaid names its switch when off");
+        for later in ["loadOnce(", "mermaidReady()", "loadScript(\"mermaid/mermaid.min.js\"", "window.mermaid", "configureMermaid("] {
+            assert!(ask < mb.find(later).unwrap_or_else(|| panic!("loadMermaid: {later}")), "loadMermaid: {later} runs before the switch");
+        }
+        assert_eq!(js.matches("loadScript(\"mermaid/").count(), 1, "Mermaid is fetched only inside the gated loader");
+        assert_eq!(js.matches("function loadMermaid(").count(), 1, "one Mermaid loader");
+        let r = js.find("function renderMermaid(").expect("renderMermaid");
+        let rb = &js[r..r + js[r..].find("\n    }\n").expect("renderMermaid end")];
+        assert!(rb.contains("return loadMermaid().then(") && !rb.contains("window.mermaid"), "renderMermaid reaches Mermaid only through the gated loader");
+        let g = js.find("const GATED = {").expect("GATED");
+        let gb = &js[g..g + js[g..].find("};").expect("GATED end")];
+        assert!(gb.contains("\n      loadMermaid,\n") && !gb.contains("loadMermaid:"), "the plugin API exports the gated loader itself");
+        assert!(js.contains("Object.freeze({ loadPrism, loadMermaid, renderMermaid })"), "__osLibs hands out the gated loader");
+        let set = src.find("async fn security_set(").expect("security_set");
+        let sb = &src[set..set + src[set..].find("\n}\n").expect("end")];
+        assert!(sb.contains("win.emit(\"security-changed\", field)"), "security_set tells the page whoever called it");
+        let ui = include_str!("../../ui/security.js");
+        assert!(ui.contains("T.event.listen(\"security-changed\"") && ui.contains("if (engineStale().length) cspAgree();"), "an engine that went off is unloaded");
+    }
+
+    /// #144 toggles 8 + 9: every clip_* command asks the gate before any GTK call; the plugin
+    /// scheme handler taints the realm before the body leaves; only a main-frame page load
+    /// (not page_csp, which iframes reach too) clears it; the native gate is wired with the window
+    #[test]
+    fn clipboard_toggles_gate_every_command_and_the_realm_taint() {
+        let clip = include_str!("clip.rs");
+        for (head, ask) in [
+            ("pub async fn clip_text(", "crate::clip_allowed(\"clip_text\")?"),
+            ("pub async fn clip_has_text(", "crate::clip_allowed(\"clip_has_text\")?"),
+            ("pub fn clip_set_text(", "crate::clip_allowed(\"clip_set_text\")?"),
+        ] {
+            let a = clip.find(head).unwrap_or_else(|| panic!("{head}"));
+            let b = &clip[a..a + clip[a..].find("\n}\n").expect("end")];
+            let q = b.find(ask).unwrap_or_else(|| panic!("{head} does not ask toggles 8 + 9"));
+            for later in ["read(", "board()", "MAX_CLIP_TEXT"] {
+                if let Some(l) = b.find(later) {
+                    assert!(q < l, "{head}: {later} runs before the clipboard gate");
+                }
+            }
+        }
+        assert_eq!(clip.matches("#[tauri::command]").count(), 3, "a new clip command must be gated too");
+        let src = include_str!("main.rs");
+        let h = src.find("register_uri_scheme_protocol(plugins::SCHEME").expect("plugin scheme");
+        let hb = &src[h..h + src[h..].find(".invoke_handler(").expect("end")];
+        let taint = hb.find(concat!("REALM_PLUGIN", ".swap(true")).expect("served plugin code taints the realm");
+        assert!(taint < hb.find("text/javascript").expect("body"), "taint before the body leaves");
+        let c = src.find("fn page_csp(").expect("page_csp");
+        let cb = &src[c..c + src[c..].find("\n}\n").expect("end")];
+        assert!(!cb.contains("REALM_PLUGIN"), "page_csp runs for iframes too: it must not clear the taint");
+        let w = src.find("fn page_window(").expect("page_window");
+        let wb = &src[w..w + src[w..].find("\n}\n").expect("end")];
+        let started = wb.find("PageLoadEvent::Started").expect("page load hook");
+        assert!(wb[started..].contains(concat!("REALM_PLUGIN", ".store(false")), "main-frame load clears the taint");
+        assert!(wb.contains("sec_clip_gate(&w)") && wb.contains("sec_clip(&w, security::effective"), "native gate wired at creation");
+        assert_eq!(src.matches(concat!("security::", "clip_check(")).count(), 1, "toggles 8 + 9 have one reader");
+    }
+
+    /// #251 + plgsettings (0.9.7 T2): turning restricted mode off pins plugin code ONLY through the
+    /// native trust question that listed it: measured before the question, written after a Trust
+    /// answer and after the stale-answer check, in the flag's own update, for the asked identity only
+    #[test]
+    fn the_trust_flip_pins_only_what_its_question_listed() {
+        let src = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+        let a = src.find("async fn plugins_set(").expect("plugins_set");
+        let ps = &src[a..a + src[a..].find("\n}\n").expect("end")];
+        let measure = ps.find("pin_ack_items(").expect("not measured");
+        let listed = ps.find("consent::trust_question_with_plugins(").expect("not listed in the question");
+        let asked = ps.find("consent::ask(slot, win, consent::Kind::Trust, q)").expect("not asked");
+        let cancel = ps.find("cancelled, nothing written").expect("cancel path");
+        let stale = ps.find("desk_proc::trust_write(asked, &life)").expect("stale check");
+        let pin = ps.find("cfgstore::Op::PluginPinSet").expect("no pin write");
+        let write = ps.rfind("cfg_update(&ops)").expect("write");
+        assert!(measure < listed && listed < asked && asked < cancel && cancel < stale && stale < pin && pin < write);
+        assert_eq!(ps.matches("cfgstore::Op::PluginPinSet").count(), 1);
+        assert!(ps.contains("t && key.id.as_deref() == Some(vid.as_str())"), "pins only on ON, for the asked identity");
+    }
+
+    /// #144 toggle 12: lockdown's pieces outside the overlay are wired — every trust check reads
+    /// restricted (is_trusted_key asks first), a trust-ON is refused, the page CSP drops wasm,
+    /// "Restart now" is registered, refused while nothing waits for a restart, and only a
+    /// restart token lets the child past the lock probe / wait for the old window's lock
+    #[test]
+    fn lockdown_is_wired_through_trust_csp_and_restart() {
+        let src = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+        let body = |head: &str| -> String {
+            let a = src.find(head).unwrap_or_else(|| panic!("{head}"));
+            src[a..a + src[a..].find("\n}\n").expect("end")].to_string()
+        };
+        let pl = include_str!("plugins.rs");
+        let k = pl.find("pub fn is_trusted_key(").expect("is_trusted_key");
+        let kb = &pl[k..k + pl[k..].find("\n}\n").expect("end")];
+        assert!(kb.find("crate::security::trust_blocked()").expect("no lockdown check") < kb.find("TRUST_KEY").expect("flag read"), "lockdown after the flag");
+        let ps = body("async fn plugins_set(");
+        assert!(ps.find("security::trust_blocked()").expect("trust-ON not refused") < ps.find("consent::admit()").expect("admit"));
+        assert!(body("fn page_csp(").contains("eff.lockdown,"), "page CSP ignores lockdown");
+        let rs = body("async fn security_restart(");
+        assert!(rs.find("restartPending").expect("pending gate") < rs.find(concat!("spawn::restart_", "token()")).expect("token"));
+        assert!(src[src.find("generate_handler![").unwrap()..].contains("security_set, security_restart,"), "not registered");
+        assert!(body("fn spawn_checked(").contains("spawn::restart_of(&s.token)).is_some_and(spawn::alive)"));
+        let m = body("\nfn main() {");
+        assert!(m.contains("bind_vault_boot_after(&vault, p, &vaultlock::env_lock_dir(), restart)"), "boot does not wait for a restart");
+        assert_eq!(src.matches(concat!("spawn::restart_", "token()")).count(), 1, "restart tokens are minted by security_restart only");
     }
 
     #[test]
@@ -7696,6 +15358,24 @@ mod tests {
         let g = graph_of(&docs);
         assert_eq!(g.nodes.iter().map(|n| (n.name.as_str(), n.resolved)).collect::<Vec<_>>(), vec![("A", true), ("sub/C", true), ("Nope.md", false)]);
         assert_eq!(g.edges, vec![(0, 1), (0, 2)]);
+    }
+
+    #[test]
+    fn search_property_query_hits_the_key_line() {
+        let docs = vec![
+            ("A".to_string(), "---\ntitle: t\nstatus: done\n---\nstatus in the body\n".to_string()),
+            ("B".to_string(), "---\nstatus: open\n---\n".to_string()),
+            ("C".to_string(), "status: not frontmatter\n".to_string()),
+        ];
+        let h = search_docs(docs_ref(&docs), "[status]");
+        assert_eq!(h.iter().map(|x| (x.note.as_str(), x.line, x.snippet.as_str())).collect::<Vec<_>>(),
+                   vec![("A", 2, "status: done"), ("B", 1, "status: open")]);
+        assert_eq!(h[0].offset, 13, "the offset is the key line's start in the file (4 + 9 bytes)");
+        let h = search_docs(docs_ref(&docs), "[status:OPEN]");
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].note, "B");
+        // not a bracket term: the plain text search as before
+        assert_eq!(search_docs(docs_ref(&docs), "status").len(), 4);
     }
 
     #[test]
@@ -8153,11 +15833,12 @@ mod tests {
         )
         .unwrap();
         let t = read_bm_tree(&root);
-        // the pane paints ONLY what we model...
-        assert_eq!(bm_rows_of(&t).iter().map(|r| r.name.clone()).collect::<Vec<_>>(), vec!["Plain"]);
-        // ...row 0 is "Plain" even though two opaque entries precede it on
+        // the pane paints ONLY what we model — issue #31: a canvas path is modelled now
+        // (D3, painted by its basename), the search entry still is not...
+        assert_eq!(bm_rows_of(&t).iter().map(|r| r.name.clone()).collect::<Vec<_>>(), vec!["Diagram.canvas", "Plain"]);
+        // ...row 1 is "Plain" even though an opaque entry precedes the canvas on
         // disk: rows never number an opaque, paths stay raw child indices
-        assert_eq!(bm_path_of(&t, 0), Some(vec![2]));
+        assert_eq!(bm_path_of(&t, 1), Some(vec![2]));
         // ...and an edit does not cost the vault the other two entries
         let mut t = t;
         bm_toggle_in(&mut t, "Plain"); // remove the only modelled entry
@@ -8169,6 +15850,233 @@ mod tests {
         assert_eq!(items[0]["ctime"], serde_json::json!(1789851600000u64), "ctime included");
         assert_eq!(items[1]["path"], "Diagram.canvas");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// issue #44: a `.pdf` file bookmark (stock writes them) is a painted row
+    /// flagged `pdf`, named by its full vault path; it is no note name, and a
+    /// write gives it back byte-for-byte in stock's key order.
+    #[test]
+    fn issue44_pdf_bookmark_is_painted_and_rides_through() {
+        let body = r#"{"items": [
+                {"type": "file", "ctime": 7, "path": "docs/Paper.PDF"},
+                {"type": "file", "ctime": 8, "path": "Spec.pdf", "title": "The spec"},
+                {"type": "file", "ctime": 9, "path": ".pdf"},
+                {"type": "file", "ctime": 10, "path": "Plain.md"}
+            ]}"#;
+        let t = parse_bm_tree(body);
+        let rows = bm_rows_of(&t);
+        assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["docs/Paper.PDF", "Spec.pdf", "Plain"]);
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), vec!["Paper.PDF", "The spec", "Plain"]);
+        assert_eq!(rows.iter().map(|r| r.pdf).collect::<Vec<_>>(), vec![true, true, false]);
+        assert_eq!(bm_path_of(&t, 2), Some(vec![3]), "the bare .pdf stays opaque");
+        let mut names = Vec::new();
+        bm_names(&t, &mut names);
+        assert_eq!(names, vec!["Plain"]);
+        let v: serde_json::Value = serde_json::from_str(&bm_emit(&t, &[])).unwrap();
+        assert_eq!(v["items"][0], serde_json::json!({"type": "file", "ctime": 7, "path": "docs/Paper.PDF"}));
+        assert_eq!(v["items"][1], serde_json::json!({"type": "file", "ctime": 8, "path": "Spec.pdf", "title": "The spec"}));
+        assert_eq!(v["items"][3]["path"], "Plain.md");
+    }
+
+    /// issue #31 (docs/recon-bm31 D1-D3): stock's graph item, our local-graph item and a canvas
+    /// / base file item are PAINTED rows, and a write gives every one back byte-for-byte per item
+    /// (stock layout, key order, unknown keys); search stays opaque and unpainted.
+    /// issue #579: a folder item is a painted Folder row (`folder: true`), round-tripped the same.
+    #[test]
+    fn issue31_graph_canvas_items_paint_and_round_trip() {
+        let body = r#"{"items": [
+                {"type": "graph", "ctime": 1, "title": "Untitled Graph", "options": {"search": "path:F", "repelStrength": 13, "zz": [1]}},
+                {"type": "graph", "ctime": 2, "title": "B (local)", "options": {"search": ""}, "local": {"file": "B.md", "localJumps": 2}},
+                {"type": "file", "ctime": 3, "path": "Board.canvas"},
+                {"type": "file", "ctime": 4, "path": "Notes.base"},
+                {"type": "search", "ctime": 5, "query": "alpha"},
+                {"type": "folder", "ctime": 6, "path": "F"},
+                {"type": "graph", "ctime": 7, "title": 3},
+                {"type": "file", "ctime": 8, "path": "P.md"}
+            ]}"#;
+        let t = parse_bm_tree(body);
+        let rows = bm_rows_of(&t);
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+                   vec!["Untitled Graph", "B (local)", "Board.canvas", "Notes.base", "F", "P"]);
+        assert_eq!(rows[0].graph.as_ref().unwrap()["options"]["repelStrength"], 13);
+        assert_eq!(rows[0].graph.as_ref().unwrap()["local"], serde_json::Value::Null);
+        assert_eq!(rows[1].graph.as_ref().unwrap()["local"]["file"], "B.md");
+        assert_eq!(rows.iter().map(|r| (r.path, r.pdf)).collect::<Vec<_>>(),
+                   vec![(false, false), (false, false), (true, false), (true, false), (false, false), (false, false)]);
+        assert_eq!(rows.iter().map(|r| r.folder).collect::<Vec<_>>(), vec![false, false, false, false, true, false]);
+        let mut names = Vec::new();
+        bm_names(&t, &mut names);
+        assert_eq!(names, vec!["P"], "a graph / canvas row is no note name");
+        let src: serde_json::Value = serde_json::from_str(body).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&bm_emit(&t, &[])).unwrap();
+        for i in 0..8 {
+            assert_eq!(serde_json::to_string(&out["items"][i]).unwrap(), serde_json::to_string(&src["items"][i]).unwrap(), "item {i}");
+        }
+    }
+
+    /// issue #118: a bookmark-opened graph's edits land in THAT item only — options merged in
+    /// place (unknown keys, title, ctime, key order, position kept), the four local keys in
+    /// `local`; a renamed / deleted / ambiguous item refuses, nothing is ever created.
+    #[test]
+    fn issue118_graph_bookmark_write_back() {
+        let body = r#"{"items": [
+                {"type": "file", "ctime": 1, "path": "Home.md"},
+                {"type": "group", "ctime": 2, "items": [
+                    {"type": "graph", "ctime": 3, "title": "Untitled Graph", "options": {"search": "q", "repelStrength": 13, "zz": [1]}, "mine": 1}
+                ], "title": "G"},
+                {"type": "graph", "ctime": 4, "title": "B (local)", "options": {"search": ""}, "local": {"file": "B.md", "localJumps": 1, "localBacklinks": true}},
+                {"type": "graph", "ctime": 5, "title": "Dup"},
+                {"type": "graph", "ctime": 5, "title": "Dup"}
+            ]}"#;
+        let m = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let none = serde_json::Map::new();
+        let n = |c: u64| serde_json::Number::from(c);
+        let mut t = parse_bm_tree(body);
+        let rows = bm_rows_of(&t);
+        let gs = rows.iter().find(|r| r.label == "Untitled Graph").unwrap().graph.clone().unwrap();
+        assert_eq!((gs["ctime"].clone(), gs["title"].clone()), (serde_json::json!(3), serde_json::json!("Untitled Graph")), "the row carries its key");
+        bm_graph_patch_in(&mut t, Some(&n(3)), Some("Untitled Graph"), false,
+                          &m(serde_json::json!({"repelStrength": 7.5, "showOrphans": false})), &none).unwrap();
+        bm_graph_patch_in(&mut t, Some(&n(4)), Some("B (local)"), true,
+                          &m(serde_json::json!({"search": "x"})), &m(serde_json::json!({"localJumps": 3}))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&bm_emit(&t, &[])).unwrap();
+        let g = &v["items"][1]["items"][0];
+        assert_eq!(g, &serde_json::json!({"type": "graph", "ctime": 3, "title": "Untitled Graph",
+            "options": {"search": "q", "repelStrength": 7.5, "zz": [1], "showOrphans": false}, "mine": 1}));
+        assert_eq!(g["options"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["search", "repelStrength", "zz", "showOrphans"]);
+        assert_eq!(v["items"][2]["local"], serde_json::json!({"file": "B.md", "localJumps": 3, "localBacklinks": true}));
+        assert_eq!(v["items"][2]["options"], serde_json::json!({"search": "x"}));
+        let before = bm_emit(&t, &[]);
+        for (c, ti, lg) in [(3, "Renamed", false), (9, "Untitled Graph", false), (3, "Untitled Graph", true), (5, "Dup", false)] {
+            assert!(bm_graph_patch_in(&mut t, Some(&n(c)), Some(ti), lg, &m(serde_json::json!({"scale": 2})), &none).is_err(), "{c} {ti} {lg}");
+        }
+        assert!(bm_graph_patch_in(&mut t, Some(&n(4)), Some("B (local)"), true, &m(serde_json::json!({"localJumps": 2})), &none).is_err(), "local key in options");
+        assert!(bm_graph_patch_in(&mut t, Some(&n(4)), Some("B (local)"), true, &none, &m(serde_json::json!({"file": "Z.md"}))).is_err(), "centre is not patched");
+        assert!(bm_graph_patch_in(&mut t, Some(&n(3)), Some("Untitled Graph"), false, &none, &m(serde_json::json!({"localJumps": 2}))).is_err());
+        assert_eq!(bm_emit(&t, &[]), before, "a refused write-back changes nothing");
+    }
+
+    /// issue #31: a view node is built in stock's key order with a minted ctime and stock's default
+    /// graph title; a dragged file item already bookmarked is refused, a second graph never is.
+    #[test]
+    fn issue31_add_view_order_title_and_dup_rules() {
+        let mut t = parse_bm_tree(r#"{"items": [{"type": "file", "ctime": 1, "path": "Home.md"}]}"#);
+        let g = serde_json::json!({"type": "graph", "options": {"search": "q"}});
+        bm_add_view_at_in(&mut t, None, 1, &g).unwrap();
+        bm_add_view_at_in(&mut t, None, 1, &g).unwrap();
+        let c = serde_json::json!({"type": "file", "path": "Board.canvas"});
+        bm_add_view_at_in(&mut t, None, 1, &c).unwrap();
+        assert!(bm_add_view_at_in(&mut t, None, 0, &c).is_err(), "canvas dup refused");
+        assert!(bm_add_view_at_in(&mut t, None, 0, &serde_json::json!({"type": "file", "path": "Home.md"})).is_err());
+        assert!(bm_add_view_at_in(&mut t, None, 0, &serde_json::json!({"type": "search", "query": "x"})).is_err());
+        assert!(bm_add_view_at_in(&mut t, None, 0, &serde_json::json!({"type": "graph", "options": 3})).is_err());
+        bm_add_view_in(&mut t, None, &serde_json::json!({"type": "graph", "title": "B (local)", "options": {}, "local": {"file": "B.md"}}), Some("")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&bm_emit(&t, &[])).unwrap();
+        let it = v["items"].as_array().unwrap();
+        assert_eq!(it.len(), 5);
+        assert_eq!(it[1]["path"], "Board.canvas");
+        let keys = |o: &serde_json::Value| o.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&it[2]), vec!["type", "ctime", "title", "options"]);
+        assert_eq!(it[2]["title"], "Untitled Graph");
+        assert_eq!(keys(&it[4]), vec!["type", "ctime", "title", "options", "local"]);
+        assert_eq!(it[4]["title"], "B (local)");
+        let mut t2 = parse_bm_tree(r#"{"items": []}"#);
+        bm_add_view_in(&mut t2, None, &g, Some("Mine")).unwrap();
+        assert_eq!(bm_rows_of(&t2)[0].label, "Mine", "a typed title wins");
+        assert!(bm_toggle_path_in(&mut t2, "Board.canvas").is_ok());
+        assert_eq!(bm_rows_of(&t2)[1].name, "Board.canvas");
+        assert!(bm_toggle_path_in(&mut t2, "Board.canvas").is_ok());
+        assert_eq!(bm_rows_of(&t2).len(), 1, "toggled off");
+        assert!(bm_toggle_path_in(&mut t2, "noext").is_err());
+        bm_group_new_in(&mut t2, None).unwrap();
+        assert!(bm_remove_in(&mut t2, 1).is_err(), "a group is not removed by row");
+        bm_remove_in(&mut t2, 0).unwrap();
+        assert_eq!(bm_rows_of(&t2).iter().map(|r| r.kind.as_str()).collect::<Vec<_>>(), vec!["g"]);
+    }
+
+    /// issue #579: a folder bookmark toggles by its folder path (never a note / file of the same
+    /// name), refuses a path outside the vault or into a dot folder, and follows a moved folder in
+    /// place — the folder itself and every bookmarked folder below it, nothing else.
+    #[test]
+    fn issue579_folder_bookmark_toggle_and_follow() {
+        let mut t = parse_bm_tree(r#"{"items": [
+                {"type": "file", "ctime": 1, "path": "A.md"},
+                {"type": "group", "ctime": 2, "title": "G", "items": [{"type": "folder", "ctime": 3, "path": "A/Sub"}]},
+                {"type": "folder", "ctime": 4, "path": "AB"},
+                {"type": "folder", "ctime": 5, "path": "../out"},
+                {"type": "folder", "ctime": 6, "path": ".obsidian"}
+            ]}"#);
+        assert!(matches!(&t[3], BmNode::Opaque(_)), "an escaping folder path is carried, never painted");
+        assert!(matches!(&t[4], BmNode::Opaque(_)), "a dot folder is carried, never painted");
+        bm_toggle_folder_in(&mut t, "A").unwrap();
+        let rows = bm_rows_of(&t);
+        assert_eq!(rows.last().map(|r| (r.name.as_str(), r.label.as_str(), r.folder)), Some(("A", "A", true)));
+        assert!(rows.iter().any(|r| r.name == "A" && !r.folder), "the note A stays bookmarked");
+        for bad in ["../x", "/abs", ".trash", "a/.opensidian", "x/", ""] {
+            assert!(bm_toggle_folder_in(&mut t, bad).is_err(), "{bad} refused");
+        }
+        assert!(bm_folder_moved_walk(&mut t, "A", "Z/A"));
+        assert!(!bm_folder_moved_walk(&mut t, "Q", "R"), "nothing under Q");
+        let v: serde_json::Value = serde_json::from_str(&bm_emit(&t, &[])).unwrap();
+        assert_eq!(v["items"][0]["path"], "A.md", "a note named like the folder is not a folder");
+        assert_eq!(v["items"][1]["items"][0], serde_json::json!({"type": "folder", "ctime": 3, "path": "Z/A/Sub"}), "a nested bookmark follows in its group");
+        assert_eq!(v["items"][2]["path"], "AB", "a sibling with the same prefix stays");
+        assert_eq!(v["items"][3]["path"], "../out", "opaque carried verbatim");
+        assert_eq!(v["items"][5]["path"], "Z/A");
+        bm_toggle_folder_in(&mut t, "Z/A").unwrap();
+        assert!(!bm_rows_of(&t).iter().any(|r| r.name == "Z/A"), "toggled off");
+    }
+
+    /// issue #31 (D2/D3): every local-graph bookmark follows its renamed centre (none dropped),
+    /// a canvas bookmark follows the canvas path, and nothing else is touched.
+    #[test]
+    fn issue31_rename_follows_local_centre_and_canvas() {
+        let mut t = parse_bm_tree(r#"{"items": [
+                {"type": "graph", "ctime": 1, "title": "B (local)", "options": {}, "local": {"file": "B.md", "localJumps": 2}},
+                {"type": "group", "ctime": 2, "title": "G", "items": [{"type": "graph", "ctime": 3, "title": "B (local)", "local": {"file": "B.md"}}]},
+                {"type": "graph", "ctime": 4, "title": "Untitled Graph", "options": {"search": "B.md"}},
+                {"type": "file", "ctime": 5, "path": "Board.canvas"}
+            ]}"#);
+        assert!(bm_rename_walk(&mut t, "B", "B2"));
+        assert!(!bm_rename_walk(&mut t, "Q", "Q2"), "nothing to follow");
+        assert!(bm_rename_path_walk(&mut t, "Board.canvas", "sub/Board2.canvas"));
+        assert!(!bm_rename_path_walk(&mut t, "Other.canvas", "x.canvas"));
+        let v: serde_json::Value = serde_json::from_str(&bm_emit(&t, &[])).unwrap();
+        assert_eq!(v["items"][0]["local"], serde_json::json!({"file": "B2.md", "localJumps": 2}));
+        assert_eq!(v["items"][1]["items"][0]["local"]["file"], "B2.md");
+        assert_eq!(v["items"][2]["options"]["search"], "B.md", "a global graph's options are not a centre");
+        assert_eq!(v["items"][3]["path"], "sub/Board2.canvas");
+    }
+
+    /// PR #57 review: stock's `"title": ""` paints the basename (not a blank row), and the PDF row's
+    /// "Remove" (toggle by its path) drops THAT Pdf node — at any depth, nothing appended, the note
+    /// bookmarks around it untouched; a note bookmark of the same name still wins.
+    #[test]
+    fn issue44_pdf_bookmark_empty_title_and_remove() {
+        let body = r#"{"items": [
+                {"type": "file", "ctime": 7, "path": "Paper.pdf", "title": ""},
+                {"type": "group", "ctime": 8, "title": "G", "items": [{"type": "file", "ctime": 9, "path": "sub/In.pdf"}]},
+                {"type": "file", "ctime": 10, "path": "Alpha.md"}
+            ]}"#;
+        let mut t = parse_bm_tree(body);
+        let rows = bm_rows_of(&t);
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), vec!["Paper.pdf", "G", "In.pdf", "Alpha"]);
+        bm_toggle_in(&mut t, "Paper.pdf");
+        bm_toggle_in(&mut t, "sub/In.pdf");
+        let v: serde_json::Value = serde_json::from_str(&bm_emit(&t, &[])).unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(v["items"][0]["title"], "G");
+        assert_eq!(v["items"][0]["items"].as_array().unwrap().len(), 0);
+        assert_eq!(v["items"][1]["path"], "Alpha.md");
+        let mut t2 = parse_bm_tree(r#"{"items": [{"type": "file", "path": "x.pdf"}, {"type": "file", "path": "x.pdf.md"}]}"#);
+        bm_toggle_in(&mut t2, "x.pdf");
+        let v2: serde_json::Value = serde_json::from_str(&bm_emit(&t2, &[])).unwrap();
+        assert_eq!(v2["items"], serde_json::json!([{"type": "file", "path": "x.pdf"}]), "the note bookmark x.pdf wins");
+        // the PDF row's explicit remove (toggle_bookmark pdf:true) drops the Pdf node, never the note
+        let mut t3 = parse_bm_tree(r#"{"items": [{"type": "file", "path": "x.pdf"}, {"type": "file", "path": "x.pdf.md"}]}"#);
+        assert!(bm_drop_first_path(&mut t3, "x.pdf"));
+        let v3: serde_json::Value = serde_json::from_str(&bm_emit(&t3, &[])).unwrap();
+        assert_eq!(v3["items"], serde_json::json!([{"type": "file", "path": "x.pdf.md"}]), "only the pdf entry leaves");
     }
 
     /// R4X.17 — the painted LABEL follows Obsidian's measured rule
@@ -8535,6 +16443,16 @@ mod tests {
         bm_group_rename_in(&mut t, 2, "Work").unwrap();
         assert_eq!(bm_rows_of(&t)[2].name, "Work");
         assert!(bm_group_rename_in(&mut t, 0, "nope").is_err(), "a file row is not a group");
+        // issue #101: a FILE row's Rename sets its display title, in place; the name (the file) is untouched
+        bm_title_in(&mut t, 0, "  Alpha X ").unwrap();
+        assert_eq!((bm_rows_of(&t)[0].name.as_str(), bm_rows_of(&t)[0].label.as_str()), ("A", "Alpha X"));
+        assert_eq!(bm_value_of(&t[0])["title"], "Alpha X");
+        assert_eq!(bm_value_of(&t[0])["path"], "A.md");
+        bm_title_in(&mut t, 0, "   ").unwrap();
+        assert_eq!(bm_rows_of(&t)[0].label, "A", "a blank title clears it: the basename paints again");
+        assert!(bm_value_of(&t[0]).get("title").is_none(), "a cleared title writes no key");
+        assert!(bm_title_in(&mut t, 2, "x").is_err(), "a group row is bm_group_rename's");
+        assert!(bm_title_in(&mut t, 99, "x").is_err());
         // move a file IN, then back OUT to the top level (the superset route)
         bm_move_in_tree(&mut t, 0, Some(2)).unwrap();
         assert_eq!(
@@ -8890,6 +16808,42 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// goal bases-p5a (BASES-SEM-28, bases-sec drop-escape): a Kanban card drop on a
+    /// file.folder column is move_note(<path>, <column folder>/<name>). It cannot leave
+    /// the vault (`..`, absolute), cannot go through a symlinked folder, never lands on an
+    /// existing name; the refused source keeps its bytes. A good drop keeps the bytes.
+    #[cfg(unix)]
+    #[test]
+    fn bases_kanban_drop_move_confined() {
+        let root = r34_vault("kbdrop");
+        let out = root.with_extension("outside");
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(root.join("KB/a")).unwrap();
+        fs::create_dir_all(root.join("KB/b")).unwrap();
+        let body = "---\nstatus: todo\r\n---\nbody\n";
+        fs::write(root.join("KB/a/k01.md"), body).unwrap();
+        fs::write(root.join("KB/b/k02.md"), "PRECIOUS").unwrap();
+        fs::copy(root.join("KB/b/k02.md"), root.join("KB/a/k02.md")).unwrap();
+        std::os::unix::fs::symlink(&out, root.join("KB/link")).unwrap();
+        let mut ix = Index::build(&root);
+        for bad in ["../x/k01", "/tmp/k01", "KB/../../k01", "KB/link/k01"] {
+            assert!(move_note_in(&root, &mut ix, "KB/a/k01", bad).is_err(), "{bad}");
+        }
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "nothing landed outside the vault");
+        assert_eq!(move_note_in(&root, &mut ix, "KB/a/k02", "KB/b/k02").unwrap_err(), "target exists");
+        assert_eq!(fs::read_to_string(root.join("KB/b/k02.md")).unwrap(), "PRECIOUS");
+        assert_eq!(fs::read_to_string(root.join("KB/a/k01.md")).unwrap(), body);
+        move_note_in(&root, &mut ix, "KB/a/k01", "KB/b/k01").unwrap();
+        assert_eq!(fs::read_to_string(root.join("KB/b/k01.md")).unwrap(), body, "bytes unchanged (BOM/CRLF kept)");
+        assert!(!root.join("KB/a/k01.md").exists());
+        // undo = the same move back
+        move_note_in(&root, &mut ix, "KB/b/k01", "KB/a/k01").unwrap();
+        assert_eq!(fs::read_to_string(root.join("KB/a/k01.md")).unwrap(), body);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&out);
+    }
+
     /// R34.3: zero inbound links => (0, 0) => Obsidian shows NO modal. The
     /// count is what suppresses the prompt, so it gets its own assertion.
     #[test]
@@ -9112,6 +17066,56 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join(GRAPH_REL)).unwrap(), "{}");
     }
 
+    /// issue #603: the graph font key — good family names merge into a stock-written
+    /// graph.json (every stock key and its type survives, also across later stock-key
+    /// writes), "" (= Default) is accepted, injection characters / non-strings / an
+    /// oversized name are refused before anything is written
+    #[test]
+    fn graph_font_key_validates_and_round_trips_stock_keys() {
+        let root = r34_vault("graphfont");
+        fs::create_dir_all(root.join(".obsidian")).unwrap();
+        let stock = r#"{"collapse-filter":true,"search":"path:a","showTags":false,"showAttachments":false,"hideUnresolved":false,"showOrphans":true,"collapse-color-groups":true,"colorGroups":[{"query":"tag:#x","color":{"a":1,"rgb":14701138}}],"collapse-display":true,"showArrow":false,"textFadeMultiplier":0,"nodeSizeMultiplier":1,"lineSizeMultiplier":1,"collapse-forces":true,"centerStrength":0.518713248970312,"repelStrength":10,"linkStrength":1,"linkDistance":250,"scale":1,"close":true,"someFutureStockKey":{"nested":[1,"two",null]}}"#;
+        fs::write(root.join(GRAPH_REL), stock).unwrap();
+        let before = graph_settings_in(&root);
+        for good in ["DejaVu Sans Mono", "Noto Serif", "Source Code Pro", "IBM Plex Sans", "Noto Sans CJK JP", "文泉驿微米黑", "Font_1.0-Beta", "A, B", ""] {
+            set_graph_settings_in(&root, &serde_json::json!({ GRAPH_FONT_KEY: good })).unwrap_or_else(|e| panic!("{good:?} refused: {e}"));
+            let v = graph_settings_in(&root);
+            assert_eq!(v[GRAPH_FONT_KEY], serde_json::json!(good));
+            for (k, x) in before.as_object().unwrap() {
+                assert_eq!(&v[k], x, "stock key {k} changed by the font write");
+            }
+        }
+        // a later stock-key write keeps our key, and ours keeps theirs
+        set_graph_settings_in(&root, &serde_json::json!({ GRAPH_FONT_KEY: "Noto Serif" })).unwrap();
+        set_graph_settings_in(&root, &serde_json::json!({"repelStrength": 12, "showArrow": true})).unwrap();
+        let v = graph_settings_in(&root);
+        assert_eq!((v[GRAPH_FONT_KEY].clone(), v["repelStrength"].clone(), v["showArrow"].clone()), (serde_json::json!("Noto Serif"), serde_json::json!(12), serde_json::json!(true)));
+        assert_eq!(v["someFutureStockKey"], serde_json::json!({"nested": [1, "two", null]}), "unknown stock key round-trips");
+        assert_eq!(v["colorGroups"], before["colorGroups"]);
+        // refused: every character that could escape the quoted family in ctx.font / CSS
+        let on_disk = fs::read_to_string(root.join(GRAPH_REL)).unwrap();
+        let long = "a".repeat(GRAPH_FONT_MAX + 1);
+        let bad_strs = [
+            "Inter\"; x", "Inter'", "a;b", "a{b", "a}b", "a(b", "a)b", "url(x)", "a\\b", "a<b", "a>b",
+            "a\nb", "a\rb", "a\tb", "a\u{0}b", "a\u{7f}b", "a\u{1b}b", "a\u{2028}b", "12px/1 serif", "a:b", "a!b", "a@b", "a*b",
+            long.as_str(),
+        ];
+        for bad in bad_strs {
+            assert!(set_graph_settings_in(&root, &serde_json::json!({ GRAPH_FONT_KEY: bad })).is_err(), "{bad:?} must be refused");
+        }
+        for bad in [serde_json::json!(1), serde_json::json!(true), serde_json::json!(null), serde_json::json!(["Inter"]), serde_json::json!({"f": "Inter"})] {
+            assert!(set_graph_settings_in(&root, &serde_json::json!({ GRAPH_FONT_KEY: bad })).is_err(), "non-string {bad} must be refused");
+        }
+        // a bad font in a patch refuses the WHOLE patch: the good key beside it is not written either
+        assert!(set_graph_settings_in(&root, &serde_json::json!({"repelStrength": 3, GRAPH_FONT_KEY: "x;y"})).is_err());
+        assert_eq!(fs::read_to_string(root.join(GRAPH_REL)).unwrap(), on_disk, "file untouched by refused patches");
+        // exactly the cap is fine
+        set_graph_settings_in(&root, &serde_json::json!({ GRAPH_FONT_KEY: "b".repeat(GRAPH_FONT_MAX) })).unwrap();
+        // the font is a vault-wide view preference: it never leaks into a graph bookmark
+        let kept = bm_graph_keep("options", &serde_json::json!({ GRAPH_FONT_KEY: "Noto Serif", "scale": 1 }));
+        assert_eq!(kept, serde_json::json!({"scale": 1}));
+    }
+
     /// goal/linebreak REQ-1: strictLineBreaks lives in app.json, default false,
     /// and writing it MERGES (other keys survive, the key stays on false)
     #[test]
@@ -9128,6 +17132,78 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(root.join(".obsidian/app.json")).unwrap()).unwrap();
         assert_eq!(v["strictLineBreaks"], serde_json::Value::Bool(false), "Obsidian keeps the key on false");
         assert_eq!(v["alwaysUpdateLinks"], serde_json::Value::Bool(true));
+    }
+
+    /// issue #657: vimMode lives in app.json, default OFF (absent, unparsable or non-bool = off),
+    /// a vault that already has vimMode:true reads on, and the write merges (other keys survive)
+    #[test]
+    fn vim_mode_round_trips_in_app_json_default_off() {
+        let root = r34_vault("vimmode");
+        assert!(!app_bool_in(&root, "vimMode"), "no app.json: vim is off by default");
+        fs::create_dir_all(root.join(".obsidian")).unwrap();
+        for (body, want) in [("{}", false), ("not json", false), (r#"{"vimMode":"true"}"#, false), (r#"{"vimMode":1}"#, false), (r#"{"vimMode":false}"#, false), (r#"{"vimMode":true}"#, true)] {
+            fs::write(root.join(".obsidian/app.json"), body).unwrap();
+            assert_eq!(app_bool_in(&root, "vimMode"), want, "app.json {body}");
+        }
+        fs::write(root.join(".obsidian/app.json"), r#"{"alwaysUpdateLinks":true}"#).unwrap();
+        set_app_bool_in(&root, "vimMode", true).unwrap();
+        assert!(app_bool_in(&root, "vimMode"));
+        assert!(link_consent_in(&root), "the other key survived");
+        set_app_bool_in(&root, "vimMode", false).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join(".obsidian/app.json")).unwrap()).unwrap();
+        assert_eq!(v["vimMode"], serde_json::Value::Bool(false), "the key stays on false");
+        assert_eq!(v["alwaysUpdateLinks"], serde_json::Value::Bool(true));
+        fs::write(root.join(".obsidian/app.json"), "[1]").unwrap();
+        assert!(set_app_bool_in(&root, "vimMode", true).is_err(), "a non-object app.json is refused");
+        assert_eq!(fs::read_to_string(root.join(".obsidian/app.json")).unwrap(), "[1]");
+    }
+
+    /// goal fold-heading R4: foldHeading lives in app.json, default TRUE (absent, unparsable
+    /// or non-bool = on), only a JSON false turns it off, and the write merges
+    #[test]
+    fn fold_heading_round_trips_in_app_json_default_on() {
+        let root = r34_vault("foldhead");
+        assert!(fold_heading_in(&root), "no app.json: folding is on by default");
+        fs::create_dir_all(root.join(".obsidian")).unwrap();
+        for (body, want) in [("{}", true), ("not json", true), (r#"{"foldHeading":"false"}"#, true), (r#"{"foldHeading":0}"#, true), (r#"{"foldHeading":null}"#, true), (r#"{"foldHeading":false}"#, false), (r#"{"foldHeading":true}"#, true)] {
+            fs::write(root.join(".obsidian/app.json"), body).unwrap();
+            assert_eq!(fold_heading_in(&root), want, "app.json {body}");
+        }
+        fs::write(root.join(".obsidian/app.json"), r#"{"alwaysUpdateLinks":true}"#).unwrap();
+        set_app_bool_in(&root, "foldHeading", false).unwrap();
+        assert!(!fold_heading_in(&root));
+        assert!(link_consent_in(&root), "the other key survived");
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join(".obsidian/app.json")).unwrap()).unwrap();
+        assert_eq!(v["foldHeading"], serde_json::Value::Bool(false), "the key stays on false");
+        set_app_bool_in(&root, "foldHeading", true).unwrap();
+        assert!(fold_heading_in(&root));
+        // a non-object app.json is refused, not replaced
+        fs::write(root.join(".obsidian/app.json"), "[1]").unwrap();
+        assert!(set_app_bool_in(&root, "foldHeading", false).is_err());
+        assert_eq!(fs::read_to_string(root.join(".obsidian/app.json")).unwrap(), "[1]");
+    }
+
+    /// issue #119: "Properties in document" lives in app.json, default visible, written by
+    /// merge; an unknown mode and an unparsable app.json are refused (the file is untouched)
+    #[test]
+    fn props_mode_round_trips_in_app_json() {
+        let root = r34_vault("propsmode");
+        assert_eq!(props_mode_in(&root), "visible", "Obsidian default is Visible");
+        fs::create_dir_all(root.join(".obsidian")).unwrap();
+        fs::write(root.join(".obsidian/app.json"), r#"{"alwaysUpdateLinks":true}"#).unwrap();
+        set_props_mode_in(&root, "hidden").unwrap();
+        assert_eq!(props_mode_in(&root), "hidden");
+        assert!(link_consent_in(&root), "the other key survived");
+        set_props_mode_in(&root, "source").unwrap();
+        assert_eq!(props_mode_in(&root), "source");
+        assert!(set_props_mode_in(&root, "bogus").is_err());
+        assert_eq!(props_mode_in(&root), "source");
+        fs::write(root.join(".obsidian/app.json"), "{nope").unwrap();
+        assert!(set_props_mode_in(&root, "visible").is_err());
+        assert_eq!(fs::read_to_string(root.join(".obsidian/app.json")).unwrap(), "{nope", "never overwritten");
+        assert_eq!(props_mode_in(&root), "visible");
     }
 
     /// goal/minimalmargin: readableLineLength defaults ON (absent key, absent or
@@ -9176,13 +17252,18 @@ mod tests {
         let l = push_recent(l, "/a");    // re-open dedups + promotes
         assert_eq!(l, vec!["/a", "/b"]);
         let mut l = l;
-        for i in 0..10 { l = push_recent(l, &format!("/v{i}")); }
-        assert_eq!(l.len(), 8);          // capped
-        assert_eq!(l[0], "/v9");
+        // #577 raised the cap 8 -> cfgstore::RECENT_MAX (32): the intro screen lists 12+ vaults
+        assert_eq!(cfgstore::RECENT_MAX, 32);
+        let n = cfgstore::RECENT_MAX + 2;
+        for i in 0..n { l = push_recent(l, &format!("/v{i}")); }
+        assert_eq!(l.len(), cfgstore::RECENT_MAX); // capped
+        assert_eq!(l[0], format!("/v{}", n - 1));
+        assert_eq!(l[cfgstore::RECENT_MAX - 1], format!("/v{}", n - cfgstore::RECENT_MAX)); // oldest dropped
     }
 
     /// audit #1: the consented link rewrite writes fd-relative and skips a
     /// note that became a symlink after the index saw it
+    #[cfg(unix)]
     #[test]
     fn vaultfs_link_rewrite_skips_a_note_swapped_for_a_symlink() {
         use std::os::unix::fs::symlink;
@@ -9210,8 +17291,98 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
+    /// pf-save: write_note's stamp precondition. The stamp it returns is accepted back
+    /// while the disk is untouched; ANY other writer (an in-place edit, an atomic
+    /// replace, a delete) makes it refuse with STALE and leave the disk as it is.
+    #[test]
+    fn write_note_expect_refuses_a_disk_it_did_not_write() {
+        let root = tmp_vault("pfsave-stamp");
+        fs::write(root.join("S.md"), "base").unwrap();
+        let mut ix = Index::build(&root);
+        let s1 = write_note_expect(&root, &mut ix, "S", "one", None).unwrap();
+        assert!(!s1.is_empty());
+        let s2 = write_note_expect(&root, &mut ix, "S", "two", Some(&s1)).unwrap();
+        assert_eq!(fs::read_to_string(root.join("S.md")).unwrap(), "two");
+        assert_ne!(s1, s2, "an atomic replace is a new stamp");
+        assert_eq!(write_note_expect(&root, &mut ix, "S", "x", Some(&s1)).unwrap_err(), STALE);
+        // external in-place append, same inode
+        use std::io::Write as _;
+        std::fs::OpenOptions::new().append(true).open(root.join("S.md")).unwrap().write_all(b"\next").unwrap();
+        assert_eq!(write_note_expect(&root, &mut ix, "S", "three", Some(&s2)).unwrap_err(), STALE);
+        assert_eq!(fs::read_to_string(root.join("S.md")).unwrap(), "two\next", "a refused save writes nothing");
+        assert_eq!(ix.content("S"), Some("two"), "and leaves the index alone");
+        let s3 = write_note_expect(&root, &mut ix, "S", "three", None).unwrap();
+        fs::remove_file(root.join("S.md")).unwrap();
+        assert_eq!(write_note_expect(&root, &mut ix, "S", "four", Some(&s3)).unwrap_err(), STALE);
+        assert!(!root.join("S.md").exists(), "a deleted note is not resurrected by the fast path");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Bases P4 (SEM-17/39): bases_cell writes only over the exact bytes the cell commit read;
+    /// an external write in between is a conflict that writes nothing, an unchanged text writes
+    /// 0 bytes (mtime untouched), a BOM/CRLF note round-trips byte-exact.
+    #[test]
+    fn bases_cell_writes_only_over_the_expected_bytes() {
+        let root = tmp_vault("bases-cell");
+        fs::create_dir_all(root.join("M")).unwrap();
+        let orig = "\u{feff}---\r\ntext: bom\r\nnum: 4\r\n---\r\nbody\r\n";
+        fs::write(root.join("M/u.md"), orig).unwrap();
+        let mut ix = Index::build(&root);
+        let mt = || fs::metadata(root.join("M/u.md")).unwrap().modified().unwrap();
+        let m0 = mt();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let r = bases_cell_in(&root, &mut ix, "M/u", orig, orig).unwrap();
+        assert_eq!(r["bytes"], 0);
+        assert_eq!(mt(), m0, "unchanged = no write");
+        let new = "\u{feff}---\r\ntext: bom\r\nnum: 5\r\n---\r\nbody\r\n";
+        let r = bases_cell_in(&root, &mut ix, "M/u", orig, new).unwrap();
+        assert_eq!(r["bytes"], new.len());
+        assert_eq!(fs::read(root.join("M/u.md")).unwrap(), new.as_bytes());
+        assert_eq!(ix.content("M/u"), Some(new), "index == disk");
+        // the cell started from `orig`: disk is `new` now -> conflict, nothing written
+        assert_eq!(bases_cell_in(&root, &mut ix, "M/u", orig, "x").unwrap_err(), CELL_CONFLICT);
+        fs::write(root.join("M/u.md"), "external").unwrap();
+        assert_eq!(bases_cell_in(&root, &mut ix, "M/u", new, "y").unwrap_err(), CELL_CONFLICT);
+        assert_eq!(fs::read_to_string(root.join("M/u.md")).unwrap(), "external");
+        fs::remove_file(root.join("M/u.md")).unwrap();
+        assert_eq!(bases_cell_in(&root, &mut ix, "M/u", "external", "z").unwrap_err(), CELL_CONFLICT);
+        assert!(!root.join("M/u.md").exists(), "a deleted note is not resurrected");
+        assert!(bases_cell_in(&root, &mut ix, "../x", "", "z").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// as-encode (#474): the save result carries the UTF-8 size of what landed on disk, so the UI's
+    /// census [svq:n,bytes] needs no whole-note TextEncoder pass per save. Same number the UI used to
+    /// compute (TextEncoder = UTF-8 = the file's size), for empty / multibyte+emoji / CRLF / 5k / 50k.
+    #[test]
+    fn write_res_bytes_is_the_utf8_size_on_disk() {
+        let root = tmp_vault("asenc-bytes");
+        let mut ix = Index::build(&root);
+        let big = |n: usize| (0..n).map(|i| format!("line {i} lorem ipsum dolor ü 🙂\n")).collect::<String>();
+        let cases: Vec<(&str, String)> = vec![
+            ("empty", String::new()),
+            ("emoji", "héllo wörld 🙂 👨‍👩‍👧 日本語 \u{200b}x\n".to_string()),
+            ("crlf", "a\r\nb  c\r\n\r\nd".to_string()),
+            ("n5k", big(5_000)),
+            ("n50k", big(50_000)),
+        ];
+        for (name, c) in &cases {
+            let stamp = write_note_expect(&root, &mut ix, name, c, None).unwrap();
+            let r = write_res(stamp.clone(), c);
+            let disk = fs::metadata(root.join(format!("{name}.md"))).unwrap().len() as usize;
+            assert_eq!(r.bytes, disk, "{name}: bytes == file size on disk");
+            assert_eq!(r.bytes, fs::read(root.join(format!("{name}.md"))).unwrap().len(), "{name}");
+            assert_eq!(serde_json::to_value(&r).unwrap(), serde_json::json!({"stamp": stamp, "bytes": disk}), "{name}: IPC shape");
+        }
+        // a multibyte note: UTF-8 bytes, not UTF-16 units (what String.length would have said)
+        let e = &cases[1].1;
+        assert!(write_res(String::new(), e).bytes > e.encode_utf16().count());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// audit #2/#4 at the command core: save + new note never follow a planted
     /// temp symlink or a symlinked parent
+    #[cfg(unix)]
     #[test]
     fn vaultfs_note_save_and_create_refuse_symlinks() {
         use std::os::unix::fs::symlink;
@@ -9241,6 +17412,7 @@ mod tests {
     /// out of the vault, EVERY config writer refuses — app.json, the layout,
     /// bookmarks, appearance.json and the built-in theme seed — and nothing
     /// is created or changed behind the link
+    #[cfg(unix)]
     #[test]
     fn vaultfs_symlinked_obsidian_refuses_every_config_write() {
         use std::os::unix::fs::symlink;
@@ -9265,6 +17437,7 @@ mod tests {
 
     /// audit #6: delete-to-trash, move, mkdir and attachment drop refuse a
     /// symlinked directory in the vault and create NOTHING behind it.
+    #[cfg(unix)]
     #[test]
     fn vaultfs_trash_move_mkdir_drop_refuse_symlinked_dirs() {
         use std::os::unix::fs::symlink;
@@ -9301,6 +17474,7 @@ mod tests {
     }
 
     /// audit #9: the sidebar folder walk never descends a symlinked dir
+    #[cfg(unix)]
     #[test]
     fn vaultfs_list_folders_skips_symlinked_dirs_and_cycles() {
         use std::os::unix::fs::symlink;
@@ -9322,6 +17496,7 @@ mod tests {
     /// audit #6, the race: the trash dir (and a move's target dir) is swapped
     /// for a symlink AFTER it was resolved. The rename goes through the held
     /// dir fd, so the note lands in the moved real dir — never outside.
+    #[cfg(unix)]
     #[test]
     fn vaultfs_dir_swapped_mid_trash_and_move_never_leaves_the_vault() {
         use std::os::unix::fs::symlink;
@@ -9360,6 +17535,7 @@ mod tests {
 
     /// S2: symlinked dir + file inside the vault are invisible: not indexed,
     /// not snapshotted, not readable, not writable, not creatable-through
+    #[cfg(unix)]
     #[test]
     fn symlinks_are_not_part_of_the_vault() {
         use std::os::unix::fs::symlink;
@@ -9399,6 +17575,148 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
+    /// SVG is served on one condition (IMG_TYPES): it is only ever shown as an
+    /// image. Pinned here: the embed is an <img>, nothing else; and the policy the
+    /// response carries runs no script, opens no connection and sandboxes it.
+    #[test]
+    fn svg_embeds_are_images_and_their_response_policy_is_inert() {
+        let root = tmp_vault("svg-embed");
+        fs::write(root.join("logo.svg"), "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>").unwrap();
+        let ix = Index::build(&root);
+        assert_eq!(ix.images(), ["logo.svg"]);
+        let h = image_html(ix.images(), "logo.svg", "");
+        assert!(h.starts_with("<img ") && h.contains(&format!("src=\"{}\"", custom_scheme_url(IMG_SCHEME, "logo.svg"))), "{h}");
+        for tag in ["<object", "<iframe", "<embed", "<svg", "<script"] {
+            assert!(!h.contains(tag), "{tag} in {h}");
+        }
+        let d: Vec<&str> = SVG_CSP.split(';').map(str::trim).collect();
+        assert!(d.contains(&"default-src 'none'") && d.contains(&"sandbox"), "{SVG_CSP}");
+        assert!(!SVG_CSP.contains("script-src") && !SVG_CSP.contains("connect-src") && !SVG_CSP.contains("http"), "{SVG_CSP}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #276: both stock embed syntaxes of a vault SVG render as ONE <img> on our
+    /// scheme, in reading view and in the editing render, and the URL round-trips
+    /// to the SVG bytes with Content-Type image/svg+xml. Case of the extension
+    /// does not matter (as for png); a sizing suffix keeps it an <img>.
+    #[test]
+    fn svg_embeds_render_as_img_in_both_syntaxes_and_round_trip() {
+        let root = tmp_vault("svg276");
+        fs::create_dir_all(root.join("art")).unwrap();
+        // BESPOKE test fixture (not an icon, not Lucide): a minimal user svg
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'><rect width='100' height='100' fill='#1971c2'/></svg>";
+        for p in ["logo.svg", "art/UP.SVG"] {
+            fs::write(root.join(p), svg).unwrap();
+        }
+        let ix = Index::build(&root);
+        assert_eq!(ix.images(), ["art/UP.SVG", "logo.svg"], "{:?}", ix.images());
+        for reading in [true, false] {
+            for md in ["![[logo.svg]]", "![](logo.svg)", "![[logo.svg|120]]", "![[UP.SVG]]", "![](art/UP.SVG)"] {
+                let h = render_with(md, &[], ix.images(), reading);
+                assert_eq!(h.matches("<img ").count(), 1, "{md} reading={reading}: {h}");
+                assert!(!h.contains("could not be found"), "{md}: {h}");
+                for tag in ["<svg", "<object", "<iframe", "<embed", "<script"] {
+                    assert!(!h.contains(tag), "{md}: {tag} in {h}");
+                }
+                let i = h.find("src=\"").unwrap() + 5;
+                let url = h[i..].split('"').next().unwrap();
+                let target = url.strip_prefix(&custom_scheme_url(IMG_SCHEME, "")).expect(url);
+                let (mime, bytes) = serve_image(&root, target).unwrap_or_else(|| panic!("{md} -> {url} served nothing"));
+                assert_eq!((mime, bytes.as_slice()), ("image/svg+xml", &svg[..]), "{md}");
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #276 negative half: an SVG is served only as a vault member. A missing
+    /// one is R29.4's banner (no URL); traversal, a symlink out of the vault and
+    /// look-alike extensions (svgz, svg.html, a note named x.svg.md) serve nothing.
+    #[test]
+    #[cfg(unix)] // symlinks, FIFOs or mode bits
+    fn svg_serving_stays_vault_confined_and_exact() {
+        use std::os::unix::fs::symlink;
+        let root = tmp_vault("svg276neg");
+        let outside = std::env::temp_dir().join(format!("opensidian-svgout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.svg"), b"<svg/>").unwrap();
+        symlink(outside.join("secret.svg"), root.join("link.svg")).unwrap();
+        for p in ["z.svgz", "page.svg.html", "n.svg.md"] {
+            fs::write(root.join(p), b"<svg/>").unwrap();
+        }
+        let ix = Index::build(&root);
+        assert!(ix.images().is_empty(), "{:?}", ix.images());
+        let h = image_html(ix.images(), "missing.svg", "");
+        assert!(h.contains("could not be found") && !h.contains(IMG_SCHEME), "{h}");
+        for t in ["link.svg", "z.svgz", "page.svg.html", "n.svg.md", "../secret.svg", "%2e%2e/secret.svg", "missing.svg"] {
+            assert!(serve_image(&root, t).is_none(), "{t} was served");
+        }
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// #276: the response headers. Every image gets its exact type + nosniff +
+    /// no-store; an SVG additionally gets SVG_CSP (no script, no network, sandbox).
+    /// Raster types keep exactly the three headers they had.
+    #[test]
+    fn img_headers_make_svg_inert_and_leave_raster_unchanged() {
+        let svg = img_headers("image/svg+xml");
+        assert!(svg.contains(&("Content-Type", "image/svg+xml")) && svg.contains(&("X-Content-Type-Options", "nosniff")), "{svg:?}");
+        assert!(svg.contains(&("Content-Security-Policy", SVG_CSP)), "{svg:?}");
+        for (_, mime) in IMG_TYPES.iter().filter(|(e, _)| *e != "svg") {
+            assert_eq!(
+                img_headers(mime),
+                vec![("Content-Type", *mime), ("X-Content-Type-Options", "nosniff"), ("Cache-Control", "no-store")]
+            );
+        }
+        let d: Vec<&str> = SVG_CSP.split(';').map(str::trim).collect();
+        for need in ["default-src 'none'", "sandbox"] {
+            assert!(d.contains(&need), "{need} missing: {SVG_CSP}");
+        }
+        for bad in ["script", "connect", "http", "*", "'self'", "unsafe-eval", "frame", "object"] {
+            assert!(!SVG_CSP.contains(bad), "{bad} in {SVG_CSP}");
+        }
+    }
+
+    /// #276 root cause guard: live preview (ui/editor.js Ed.IMG_EXTS) and the
+    /// reading view / byte server (index::IMG_EXTS) must name the SAME image set,
+    /// or one view draws an embed the other calls missing.
+    #[test]
+    fn live_preview_image_exts_match_the_index() {
+        let js = include_str!("../../ui/editor.js");
+        let line = js.lines().find(|l| l.trim_start().starts_with("IMG_EXTS: [")).expect("Ed.IMG_EXTS");
+        let inner = line.split('[').nth(1).and_then(|s| s.split(']').next()).expect(line);
+        let exts: Vec<&str> = inner.split(',').map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()).collect();
+        assert_eq!(exts, index::IMG_EXTS.to_vec(), "ui/editor.js Ed.IMG_EXTS vs index::IMG_EXTS");
+        assert!(exts.contains(&"svg"));
+    }
+
+    /// CodeAnt #262 (ui/editor.js:478): `![[https://host/logo.svg]]` is a REMOTE
+    /// image in reading view (image_html checks url_scheme before any vault
+    /// lookup), so it is the remote banner, never "<url> could not be found" —
+    /// for svg exactly as for png. Live preview must take the same decision: its
+    /// wikilink image branch hands imgEl the remote flag (as the `![](…)` branch
+    /// does), and imgEl mirrors image_html's other-scheme banner. Phase svgrender
+    /// pins the painted result in both views on the box.
+    #[test]
+    fn remote_wikilink_image_embed_is_the_remote_banner_in_both_views() {
+        for t in ["https://host/logo.svg", "https://host/logo.png", "HTTPS://HOST/LOGO.SVG", "http://host/logo.svg"] {
+            for reading in [true, false] {
+                let h = render_with(&format!("![[{t}]]"), &[], &["logo.svg".into(), "logo.png".into()], reading);
+                assert!(h.contains("data-sec=\"remoteMedia\"") && h.contains("\u{201c}remote image\u{201d} was blocked."), "{t} reading={reading}: {h}");
+                assert!(!h.contains("could not be found") && !h.contains("<img") && !h.contains("host/"), "{t} reading={reading}: {h}");
+            }
+        }
+        let h = render_with("![[ftp://host/logo.svg]]", &[], &["logo.svg".into()], true);
+        assert!(h.contains("\u{201c}remote image\u{201d} could not be found.") && !h.contains("<img"), "{h}");
+        let js = include_str!("../../ui/editor.js");
+        let wl = js.lines().find(|l| l.contains("eadd(Ed.imgEl(target,")).expect("live preview wikilink image branch");
+        assert!(wl.contains("/^https?:/i.test(target)"), "live preview ![[url]] does not pass image_html's remote decision: {wl}");
+        let body = js.split("  imgEl(target, alt, remote) {").nth(1).and_then(|s| s.split("\n  },").next()).expect("Ed.imgEl");
+        let (sch, src) = (body.find("/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)"), body.find("Ed.imgSrc(target)"));
+        assert!(sch.is_some() && sch < src, "Ed.imgEl looks a scheme target up in the vault before image_html's banner");
+    }
+
     /// R29 images, POSITIVE half: the shapes that MUST serve bytes. Kept next
     /// to the traversal test because a containment check that refuses
     /// everything also passes the negative one.
@@ -9419,8 +17737,9 @@ mod tests {
         assert_eq!(serve_image(&root, "UPPER.PNG").unwrap().0, "image/png");
         assert_eq!(serve_image(&root, "sub/nested.jpeg").unwrap().0, "image/jpeg");
         assert_eq!(serve_image(&root, "pic.png").unwrap().1, px.to_vec());
-        // R29.8: svg is NOT in v1 (scriptable, no sanitizer here); non-images never
-        assert_eq!(img_path_in(&root, "vec.svg"), None);
+        // R29.8: svg is served, as svg (IMG_TYPES says why that is safe); non-images never
+        assert_eq!(img_path_in(&root, "vec.svg"), Some(croot.join("vec.svg")));
+        assert_eq!(serve_image(&root, "vec.svg").unwrap().0, "image/svg+xml");
         assert_eq!(img_path_in(&root, "doc.md"), None);
         assert_eq!(img_path_in(&root, "pic"), None);
         // R29.4: a missing file serves nothing — same None as an escape, no leak
@@ -9440,6 +17759,7 @@ mod tests {
     /// The positive control (a genuinely SYMLINKED VAULT still serves) is in
     /// the same test on purpose: canonicalizing only one side passes one half
     /// and fails the other, which is the likely failure mode.
+    #[cfg(unix)]
     #[test]
     fn img_traversal_and_symlink_escapes_serve_no_bytes() {
         use std::os::unix::fs::symlink;
@@ -9530,9 +17850,9 @@ mod tests {
     fn media_rename_refuses_an_extension_change_or_non_media() {
         let (root, outside) = media_vault("mren-ext");
         fs::write(root.join("n.md"), b"#").unwrap();
-        fs::write(root.join("v.svg"), b"<svg/>").unwrap();
+        fs::write(root.join("v.html"), b"<html/>").unwrap();
         fs::write(root.join("pic.png"), b"png").unwrap();
-        for (a, b) in [("tone.mp3", "tone.wav"), ("tone.mp3", "tone.md"), ("tone.mp3", "tone"), ("n.md", "n.mp3"), ("n.md", "m.md"), ("pic.png", "pic.jpg"), ("v.svg", "w.svg")] {
+        for (a, b) in [("tone.mp3", "tone.wav"), ("tone.mp3", "tone.md"), ("tone.mp3", "tone"), ("n.md", "n.mp3"), ("n.md", "m.md"), ("pic.png", "pic.jpg"), ("v.html", "w.html"), ("pic.png", "pic.svg")] {
             assert!(media_rename_in(&root, a, b).is_err(), "{a} -> {b}");
         }
         assert!(root.join("tone.mp3").is_file() && root.join("n.md").is_file());
@@ -9571,6 +17891,7 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
+    #[cfg(unix)]
     #[test]
     fn media_rename_refuses_symlinks() {
         use std::os::unix::fs::symlink;
@@ -9635,6 +17956,7 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
+    #[cfg(unix)]
     #[test]
     fn media_read_refuses_non_whitelisted_types() {
         let (root, outside) = media_vault("mread-ext");
@@ -9643,7 +17965,7 @@ mod tests {
             fs::write(root.join(p), b).unwrap();
             assert!(media_read_in(&root, p, 0).is_err(), "{p} was read");
         }
-        for (e, m) in [("mp3", "audio/mpeg"), ("MP4", "video/mp4"), ("wav", "audio/wav"), ("webm", "video/webm"), ("opus", "audio/ogg")] {
+        for (e, m) in [("mp3", "audio/mpeg"), ("MP4", "video/mp4"), ("wav", "audio/wav"), ("webm", "video/webm"), ("opus", "audio/ogg"), ("3gp", "audio/3gpp")] {
             assert_eq!(media_mime(e), Some(m));
         }
         // a directory or a FIFO named like media is not a regular file (and must not hang)
@@ -9657,6 +17979,7 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
+    #[cfg(unix)]
     #[test]
     fn media_read_refuses_every_symlink_component() {
         use std::os::unix::fs::symlink;
@@ -9703,6 +18026,26 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
+    /// Windows: tauri.windows.conf.json is merged over tauri.conf.json on Windows only, and
+    /// the one thing it changes is the CSP. A boundary kept in two files drifts unless something
+    /// ties them: the Windows policy is the base policy with each custom scheme followed by the
+    /// origin WebView2 serves it from (http://<scheme>.localhost), and nothing else. So Linux and
+    /// macOS keep the exact string above, and Windows widens by those two origins only.
+    #[test]
+    fn windows_csp_is_the_base_csp_plus_the_two_webview2_origins() {
+        let csp = |c: &str| serde_json::from_str::<serde_json::Value>(c).unwrap()["app"]["security"]["csp"].as_str().unwrap().to_string();
+        let base = csp(include_str!("../tauri.conf.json"));
+        let win = csp(include_str!("../tauri.windows.conf.json"));
+        let want = base
+            .replace(&format!("{}: ", plugins::SCHEME), &format!("{s}: http://{s}.localhost ", s = plugins::SCHEME))
+            .replace(&format!("{IMG_SCHEME}:;"), &format!("{IMG_SCHEME}: http://{IMG_SCHEME}.localhost;"));
+        assert_eq!(want.matches(".localhost").count(), base.matches(".localhost").count() + 2, "the base CSP no longer names both schemes: {base}");
+        assert_eq!(win, want);
+        // and the Windows file overrides nothing else
+        let v: serde_json::Value = serde_json::from_str(include_str!("../tauri.windows.conf.json")).unwrap();
+        assert_eq!(v, serde_json::json!({ "app": { "security": { "csp": win } } }));
+    }
+
     /// R29 + S1: the CSP is a security boundary, so it is asserted as an EXACT
     /// string. A future widening (`img-src *`, an http origin, a stray
     /// 'unsafe-inline' in script-src) then fails a test instead of shipping
@@ -9722,7 +18065,7 @@ mod tests {
             "the CSP changed — if that was deliberate, say why in the commit message"
         );
         // af-fix 1a: the config (= a restricted page) names no media-src: media is default-src 'self',
-        // and blob: appears nowhere (a trusted page gains media-src 'self' blob:, csp_by_trust)
+        // and blob: appears nowhere (csp_by_trust adds media-src 'self' blob: per page: trusted af-fix 1a, restricted #139)
         assert!(!csp.contains("media-src"), "media-src in the config CSP: {csp}");
         assert!(!csp.contains("blob:"), "blob: in the config (restricted) CSP: {csp}");
         // R29: the image widening is ONE scheme token, and it is ours
@@ -9747,8 +18090,8 @@ mod tests {
         assert!(!script.contains("unsafe-inline") && !script.contains("data:") && !script.contains('*'), "{script}");
     }
 
-    /// cp-unrestricted: restricted = the config CSP unchanged (no eval, no
-    /// blob:); trusted = eval + blob: scripts and workers, nothing else widened
+    /// cp-unrestricted: restricted = the config CSP + media-src 'self' blob: ONLY (#139 click-to-play
+    /// audio: no eval, no blob: script / worker); trusted = eval + blob: scripts and workers + blob: media
     #[test]
     fn csp_by_trust_widens_only_a_trusted_vaults_scripts_and_workers() {
         const CONF: &str = include_str!("../tauri.conf.json");
@@ -9756,14 +18099,35 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert_eq!(csp_by_trust(&base, false), base);
-        // restricted (af-fix 1a): no eval, no blob: anywhere — media-src included
-        assert!(!csp_by_trust(&base, false).split_whitespace().any(|t| t == "'unsafe-eval'"));
-        assert!(!csp_by_trust(&base, false).split_whitespace().any(|t| t.starts_with("blob:")));
+        let r = csp_by_trust(&base, false);
+        // restricted (#139, operator 2026-11-16): EXACTLY the config CSP plus "; media-src 'self' blob:"
+        assert_eq!(r, format!("{base}; media-src 'self' blob:"));
+        assert_eq!(
+            r,
+            "default-src 'self'; script-src 'self' opensidian-plugin: 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data: opensidian-img:; font-src 'self'; connect-src ipc: http://ipc.localhost; media-src 'self' blob:"
+        );
+        // no 'unsafe-eval' anywhere; blob: ONLY in media-src (never script-src / worker-src / anything else)
+        assert!(!r.split_whitespace().any(|t| t == "'unsafe-eval'"), "{r}");
+        for d in r.split("; ") {
+            if !d.starts_with("media-src") {
+                assert!(!d.split_whitespace().any(|t| t.starts_with("blob:")), "blob: outside media-src in {d}");
+            }
+        }
+        assert!(!r.split("; ").any(|d| d.starts_with("worker-src")), "restricted names a worker-src: {r}");
+        let ms = |c: &str| c.split("; ").find(|d| d.starts_with("media-src")).map(str::to_owned);
+        assert_eq!(ms(&r).as_deref(), Some("media-src 'self' blob:"));
+        // every directive other than media-src is byte-identical to the config's
+        let nm = |c: &str| c.split("; ").filter(|d| !d.starts_with("media-src")).map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(nm(&r), nm(&base));
+        // an existing restricted media-src gains blob: once (not duplicated); scripts / workers untouched
+        assert_eq!(
+            csp_by_trust("script-src 'self' 'sha256-abc'; worker-src 'self'; media-src 'self'", false),
+            "script-src 'self' 'sha256-abc'; worker-src 'self'; media-src 'self' blob:"
+        );
+        assert_eq!(csp_by_trust("media-src 'self' blob:", false), "media-src 'self' blob:");
         // trusted: media-src 'self' blob: (the canvas media card Blob, cvf-mediasrv) — self + blob: only,
         // no wildcard, no remote origin, no data:, no scheme
-        let ms = |c: &str| c.split("; ").find(|d| d.starts_with("media-src")).map(str::to_owned);
-        assert_eq!(ms(&csp_by_trust(&base, false)), None);
         assert_eq!(ms(&csp_by_trust(&base, true)).as_deref(), Some("media-src 'self' blob:"));
         let t = csp_by_trust(&base, true);
         assert_eq!(
@@ -9780,8 +18144,26 @@ mod tests {
         assert_eq!(w, "script-src 'self' 'sha256-abc' 'unsafe-eval' blob:; worker-src 'self' blob:; media-src 'self' blob:");
     }
 
+    /// #144 toggle 2: page fetch / XHR / WebSocket to a remote host are refused by connect-src,
+    /// whatever toggle 2 says — no trust state and no toggle-1 value ever adds a remote / ws origin
+    #[test]
+    fn connect_src_never_names_a_remote_origin() {
+        const CONF: &str = include_str!("../tauri.conf.json");
+        let base = serde_json::from_str::<serde_json::Value>(CONF).unwrap()["app"]["security"]["csp"].as_str().unwrap().to_string();
+        for trusted in [false, true] {
+            for remote in [false, true] {
+                let c = security::csp_remote(&csp_by_trust(&base, trusted), remote);
+                let cs = c.split("; ").find(|d| d.starts_with("connect-src")).expect("connect-src").to_string();
+                for tok in cs.split_whitespace().skip(1) {
+                    assert!(matches!(tok, "ipc:" | "http://ipc.localhost" | "'self'"), "connect-src gained {tok} (trusted={trusted} remote={remote}): {cs}");
+                }
+            }
+        }
+    }
+
     /// S4: picker commands refuse system trees and dot-components, keep the
     /// roots the folder picker offers
+    #[cfg(unix)]
     #[test]
     fn picker_denies_system_paths_allows_user_roots() {
         for p in ["/etc", "/proc", "/etc/ssh", "/proc/self", "/sys", "/dev", "/usr/bin", "/boot", "/root", "/var/log",
@@ -9795,6 +18177,495 @@ mod tests {
         assert_eq!(list_dirs("/proc".into()), Vec::<String>::new());
         assert!(list_dirs("/".into()).iter().any(|d| d == "tmp"));
     }
+
+    /// #504: the pure classifier — a path that names something else than it resolves to is
+    /// Linked; a resolved directory under /run/media, /media or /mnt is Mounted
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn i504_vault_link_kind_classifies_linked_and_mounted() {
+        let k = |r: &str, c: &str| vault_link_kind(Path::new(r), Path::new(c));
+        assert_eq!(k("/home/u/notes", "/home/u/notes"), LinkKind::Plain);
+        assert_eq!(k("/home/u/./x/../notes", "/home/u/notes"), LinkKind::Plain, "lexical . and .. are not a link");
+        assert_eq!(k("/home/u/notes", "/data/notes"), LinkKind::Linked);
+        assert_eq!(k("/home/u/notes", "/run/media/u/disk/notes"), LinkKind::Linked, "a link wins over the mount");
+        for p in ["/run/media/u/disk/notes", "/media/u/disk", "/mnt/data/vault"] {
+            assert_eq!(k(p, p), LinkKind::Mounted, "{p}");
+        }
+        assert_eq!(k("/mntx/notes", "/mntx/notes"), LinkKind::Plain, "component match, not a string prefix");
+    }
+
+    /// #504: setting OFF -> a symlinked vault is refused with the S4 text naming the setting (picker,
+    /// window open, argv) and the picker does not list the link; ON -> it opens as its CANONICAL target
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn i504_symlinked_vault_off_refused_on_opens_the_canonical_target() {
+        let base = std::env::temp_dir().join(format!("opensidian-i504a-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("real/notes")).unwrap();
+        // private fixture root (0700); only the host dirs ABOVE it are out of scope (see LINKED_TRUST_ABOVE)
+        std::fs::set_permissions(&base, <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
+        LINKED_TRUST_ABOVE.with(|t| *t.borrow_mut() = Some(base.canonicalize().unwrap()));
+        std::os::unix::fs::symlink(base.join("real/notes"), base.join("link")).unwrap();
+        let (link, canon) = (base.join("link"), base.join("real/notes").canonicalize().unwrap());
+        LINKED_TEST.with(|c| c.set(false));
+        let e = vault_rules(&link).unwrap_err();
+        assert!(e.starts_with("not allowed as a vault: ") && e.ends_with("(Settings › Security › Open symlinked or mounted vaults)"), "{e}");
+        assert!(resolve_vault_arg(link.as_os_str()).unwrap_err().ends_with("Open symlinked or mounted vaults)"), "argv OFF");
+        assert!(last_vault_gate(link.clone()).is_none(), "last vault OFF");
+        let ls = list_dirs_here(&base.to_string_lossy());
+        assert!(ls.contains(&"real".to_string()) && !ls.contains(&"link".to_string()), "OFF: link not listed: {ls:?}");
+        assert_eq!(vault_rules(&canon), Ok(canon.clone()), "a plain vault is untouched by the setting");
+        LINKED_TEST.with(|c| c.set(true));
+        assert_eq!(vault_rules(&link), Ok(canon.clone()), "ON: the canonical target, never the link");
+        assert_eq!(resolve_vault_arg(link.as_os_str()), Ok(canon.clone()));
+        assert_eq!(last_vault_gate(link.clone()), Some(canon.clone()));
+        assert!(list_dirs_here(&base.to_string_lossy()).contains(&"link".to_string()), "ON: link listed");
+        LINKED_TEST.with(|c| c.set(false));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #577 x #504: a folder DROPPED on the intro screen through a symlink is gated like the picker:
+    /// OFF -> refused naming the setting (the drop canonicalizes, so the gate must see the path as dropped);
+    /// ON -> opens as the canonical target
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn i577_dropped_symlink_obeys_the_linked_vaults_setting() {
+        let base = std::env::temp_dir().join(format!("opensidian-i577l-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("real/notes")).unwrap();
+        std::fs::set_permissions(&base, <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
+        LINKED_TRUST_ABOVE.with(|t| *t.borrow_mut() = Some(base.canonicalize().unwrap()));
+        std::os::unix::fs::symlink(base.join("real/notes"), base.join("link")).unwrap();
+        let (link, canon) = (base.join("link"), base.join("real/notes").canonicalize().unwrap());
+        LINKED_TEST.with(|c| c.set(false));
+        let e = drop_vault_paths(std::slice::from_ref(&link)).unwrap_err();
+        assert!(e.starts_with("not allowed as a vault: ") && e.ends_with("Open symlinked or mounted vaults)"), "OFF: {e}");
+        assert_eq!(drop_vault_paths(std::slice::from_ref(&canon)), Ok(canon.display().to_string()), "a plain folder still opens");
+        LINKED_TEST.with(|c| c.set(true));
+        assert_eq!(drop_vault_paths(std::slice::from_ref(&link)), Ok(canon.display().to_string()), "ON: the canonical target");
+        LINKED_TEST.with(|c| c.set(false));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #504 T2 + S4 with the setting ON: a link to a system tree stays refused, a target any user
+    /// can write is refused, a target in a sticky world-writable parent (/tmp) is fine
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn i504_on_still_refuses_system_and_other_user_writable_targets() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("opensidian-i504b-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // private fixture root (0700); only the host dirs ABOVE it are out of scope (see LINKED_TRUST_ABOVE)
+        std::fs::set_permissions(&base, <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
+        LINKED_TRUST_ABOVE.with(|t| *t.borrow_mut() = Some(base.canonicalize().unwrap()));
+        fs::create_dir_all(base.join("shared")).unwrap();
+        fs::set_permissions(base.join("shared"), fs::Permissions::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(base.join("shared"), base.join("to-shared")).unwrap();
+        std::os::unix::fs::symlink("/etc", base.join("to-etc")).unwrap();
+        fs::create_dir_all(base.join("open/v")).unwrap();
+        fs::set_permissions(base.join("open"), fs::Permissions::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(base.join("open/v"), base.join("to-v")).unwrap();
+        let r = |n: &str| vault_rules_with(&base.join(n), true);
+        assert!(r("to-etc").unwrap_err().starts_with("not allowed as a vault: /etc"), "S4 on the target");
+        assert!(r("to-shared").unwrap_err().contains("can be changed by another user"), "o+w target");
+        assert!(r("to-v").unwrap_err().contains("can be changed by another user"), "o+w parent without sticky");
+        fs::set_permissions(base.join("open"), fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(r("to-v"), Ok(base.join("open/v").canonicalize().unwrap()), "sticky o+w parent (like /tmp) is fine");
+        // the fixture root itself is still checked: o+w without sticky there refuses too
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(r("to-v").unwrap_err().contains("can be changed by another user"), "o+w fixture root");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        LINKED_TRUST_ABOVE.with(|t| *t.borrow_mut() = None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #504 decision B (Flatpak/bwrap user namespace): the overflow uid counts as root for a PARENT
+    /// folder only; the vault folder itself must still be ours or root's, and outside a user
+    /// namespace (None) nothing changes
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn i504_userns_overflow_uid_trusted_for_parents_only() {
+        let (me, other, ofl) = (1000, 1001, 65534);
+        assert!(linked_owner_ok(me, me, None, false) && linked_owner_ok(0, me, None, true));
+        assert!(!linked_owner_ok(other, me, None, true), "another user's parent");
+        assert!(!linked_owner_ok(ofl, me, None, true), "initial namespace: 65534 is just another user");
+        assert!(linked_owner_ok(ofl, me, Some(ofl), true), "userns: unmapped root parent (/run/media)");
+        assert!(!linked_owner_ok(ofl, me, Some(ofl), false), "userns: the vault folder itself must be ours");
+        assert!(!linked_owner_ok(other, me, Some(ofl), true), "userns: a MAPPED other user stays refused");
+        // on disk: our own folder seen from a different euid is refused even when its uid is the overflow uid
+        let base = std::env::temp_dir().join(format!("opensidian-i504c-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("v")).unwrap();
+        std::fs::set_permissions(&base, <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
+        LINKED_TRUST_ABOVE.with(|t| *t.borrow_mut() = Some(base.canonicalize().unwrap()));
+        let v = base.join("v").canonicalize().unwrap();
+        // SAFETY: geteuid has no preconditions and cannot fail
+        let real = unsafe { libc::geteuid() };
+        let fake = if real == 4242 { 4243 } else { 4242 };
+        assert!(linked_target_safe(&v, real, None).is_ok());
+        // (as root the folder is root-owned = trusted by design; the rule is only observable for a user)
+        if real != 0 {
+            assert!(linked_target_safe(&v, fake, Some(real)).unwrap_err().contains(&format!("{} can be changed", v.display())), "target owner rule ignores ns_overflow");
+            assert!(linked_target_safe(&v, fake, None).is_err());
+        }
+        LINKED_TRUST_ABOVE.with(|t| *t.borrow_mut() = None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// bot review #585 (locales main.ftl:693 "it must not be writable by other users"): a GROUP-
+    /// writable vault folder, or a group-writable parent without the sticky bit, is refused like a
+    /// world-writable one, unless the group is the user's own private group (UPG: named like the
+    /// user, no other member; Fedora/Debian umask 002 makes every folder g+w for it)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn i585_group_writable_target_or_parent_refused_unless_own_private_group() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("opensidian-i585g-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("p/v")).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        LINKED_TRUST_ABOVE.with(|t| *t.borrow_mut() = Some(base.canonicalize().unwrap()));
+        let (p, v) = (base.join("p"), base.join("p/v").canonicalize().unwrap());
+        let set = |d: &Path, m: u32| fs::set_permissions(d, fs::Permissions::from_mode(m)).unwrap();
+        // SAFETY: geteuid has no preconditions and cannot fail
+        let me = unsafe { libc::geteuid() };
+        let chk = || linked_target_safe(&v, me, None);
+        set(&p, 0o700);
+        set(&v, 0o700);
+        LINKED_GROUP_PRIVATE.with(|c| c.set(Some(false))); // the folder's group has other members
+        assert!(chk().is_ok(), "owner-only");
+        set(&v, 0o750);
+        assert!(chk().is_ok(), "group may read");
+        set(&v, 0o770);
+        assert!(chk().unwrap_err().contains(&format!("{} can be changed by another user", v.display())), "g+w vault folder");
+        set(&v, 0o700);
+        set(&p, 0o770);
+        assert!(chk().unwrap_err().contains(&format!("{} (above {}) can be changed", p.display(), v.display())), "g+w parent");
+        set(&p, 0o1770);
+        assert!(chk().is_ok(), "sticky g+w parent: others cannot rename or replace the vault");
+        // UPG: the user's own private group writing is the user writing
+        LINKED_GROUP_PRIVATE.with(|c| c.set(Some(true)));
+        set(&p, 0o770);
+        set(&v, 0o770);
+        assert!(chk().is_ok(), "own private group (umask 002)");
+        set(&v, 0o777);
+        assert!(chk().is_err(), "world-writable stays refused");
+        set(&v, 0o700);
+        set(&p, 0o700);
+        LINKED_GROUP_PRIVATE.with(|c| c.set(None));
+        LINKED_TRUST_ABOVE.with(|t| *t.borrow_mut() = None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// bot review #585: the mode + UPG rules themselves (pure), and the NSS lookup on this host
+    #[cfg(unix)]
+    #[test]
+    fn i585_mode_and_private_group_rules() {
+        for (mode, priv_ok, parent, want) in [
+            (0o700, false, false, true), (0o750, false, false, true), (0o755, false, false, true),
+            (0o770, false, false, false), (0o770, true, false, true), (0o775, true, false, true),
+            (0o777, true, false, false), (0o1777, true, false, false), (0o1770, false, false, false),
+            (0o770, false, true, false), (0o1770, false, true, true), (0o1777, false, true, true),
+            (0o777, true, true, false), (0o2775, false, true, false), (0o2775, true, true, true),
+        ] {
+            assert_eq!(linked_mode_ok(mode, move || priv_ok, parent), want, "mode {mode:o} private={priv_ok} parent={parent}");
+        }
+        // the group lookup is only paid for a group-writable folder
+        assert!(linked_mode_ok(0o755, || panic!("looked up"), false));
+        let me: &[u8] = b"alice";
+        assert!(private_group_rule(me, b"alice", &[]));
+        assert!(private_group_rule(me, b"alice", &[b"alice"]));
+        assert!(!private_group_rule(me, b"alice", &[b"alice", b"bob"]), "another member");
+        assert!(!private_group_rule(me, b"users", &[]), "a shared group (openSUSE users, /mnt root:users)");
+        assert!(!private_group_rule(b"", b"", &[]));
+        // SAFETY: geteuid has no preconditions and cannot fail
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 {
+            assert!(!user_private_group(0, euid), "gid 0 (root) is never a user's private group");
+        }
+        assert!(!user_private_group(u32::MAX - 7, euid), "unknown gid: no");
+    }
+
+    /// Windows twin of the picker test: the system trees are the Windows ones (case-insensitive, with or
+    /// without canonicalize's `\\?\` form), the user's own folders and other drives stay browsable.
+    #[cfg(windows)]
+    #[test]
+    fn picker_denies_windows_system_paths_allows_user_roots() {
+        for p in [r"C:\Windows", r"c:\windows\system32", r"C:\Program Files\App", r"C:\Program Files (x86)", r"C:\ProgramData", r"\\?\C:\Windows\System32", r"C:\Users\u\.ssh", r"C:\Users\u\..\..\Windows", r"relative", ""] {
+            assert!(!picker_allows(Path::new(p)), "{p} must be denied");
+        }
+        for p in [r"C:\", r"D:\vaults", r"D:\Code\notes", r"\\?\D:\vault", r"C:\Users\u\Documents\notes"] {
+            assert!(picker_allows(Path::new(p)), "{p} must be allowed");
+        }
+    }
+
+    /// 09-F4: the deny-list holds against every spelling of a system tree: `/` separators, the
+    /// device and GLOBALROOT namespaces, admin shares and UNC (refused before any filesystem call),
+    /// 8.3 aliases (canonicalized), alternate streams, and the system drive wherever it is.
+    #[cfg(windows)]
+    #[test]
+    fn picker_deny_list_survives_respelling() {
+        for p in [r"C:/Windows", r"c:/WINDOWS/system32", r"C:\Windows/System32", r"\\.\C:\Windows", r"\\?\GLOBALROOT\Device\HarddiskVolume1\Windows",
+                  r"\\localhost\C$\Users", r"\\203.0.113.7\share\vault", r"\\?\UNC\host\share\vault", r"\\host@80\dav\vault", r"C:\Users\u\notes:stream", r"C:notes"] {
+            assert!(!picker_allows(Path::new(p)), "{p} must be denied");
+        }
+        for short in [r"C:\PROGRA~1", r"C:\PROGRA~2", r"C:\WINDOWS\SYSTEM~1"] {
+            if Path::new(short).exists() {
+                assert!(!picker_allows(Path::new(short)), "{short} (8.3 alias) must be denied");
+            }
+        }
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let root = PathBuf::from(root);
+            assert!(!picker_allows(&root), "the system root {} must be denied", root.display());
+            assert!(!picker_allows(&root.join("Temp")), "below the system root must be denied");
+        }
+        assert!(win_disk_path(Path::new(r"C:\x")) && win_disk_path(Path::new(r"\\?\D:\x")));
+        for p in [r"\\host\s\x", r"\\?\UNC\h\s", r"\\.\C:\x", r"\\?\GLOBALROOT\x", r"C:x", r"\x"] {
+            assert!(!win_disk_path(Path::new(p)), "{p} is not a plain drive path");
+        }
+    }
+
+    /// 05-F1 / 08-F5: the folder dialog's start folder is a plain `X:\` path or nothing, judged
+    /// lexically first (no filesystem call can reach a share), and its title is never the caller's.
+    #[test]
+    fn pick_folder_start_and_title_are_not_the_callers() {
+        for ok in [r"C:\", r"C:\Users\u\Documents", r"d:\vaults\notes"] {
+            assert!(pick_start_lexical(ok), "{ok} must pass the lexical check");
+        }
+        for bad in [r"\\203.0.113.7\s", r"\\?\C:\x", r"\\?\UNC\h\s", r"\\.\C:\x", r"C:\x\\host\s", "C:/x", r"C:\a:b", r"C:x", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                    "shell:Downloads", "file://host/share", "https://x.example/", "", "C:", "C:\\x\u{0}y", r"C:\*", "1:\\x"] {
+            assert!(!pick_start_lexical(bad), "{bad:?} must be refused");
+        }
+        assert_eq!(pick_title(Some("Open folder as vault")), "Open folder as vault");
+        assert_eq!(pick_title(Some("Choose where to create the vault")), "Choose where to create the vault");
+        assert_eq!(pick_title(Some("Opensidian: re-select your vault to finish the update")), "Choose a folder");
+        assert_eq!(pick_title(None), "Choose a folder");
+        let src = include_str!("main.rs");
+        let f = &src[src.find(concat!("async fn ", "pick_folder(")).unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        assert!(f.contains("pick_title(title.as_deref())") && f.contains("!tainted && pick_start_ok(s)"), "pick_folder must not pass the caller's title/start through");
+        assert!(include_str!("pick_win.rs").contains("start.filter(|s| crate::pick_start_lexical(s))"), "pick_win re-checks start before the shell parses it");
+    }
+
+    /// RC3 helpers: Windows path comparison is component-wise and case-blind
+    #[test]
+    fn win_norm_and_under_compare_components() {
+        assert_eq!(win_norm(r"\\?\C:\Windows\"), r"c:\windows");
+        assert_eq!(win_norm("C:/Program Files/"), r"c:\program files");
+        assert_eq!(win_norm(r"C:\"), r"c:\");
+        assert!(win_under(r"c:\windows\system32", r"c:\windows"));
+        assert!(win_under(r"c:\windows", r"c:\windows"));
+        assert!(!win_under(r"c:\windowsx", r"c:\windows"));
+        assert!(win_under(r"c:\x", r"c:\"));
+        assert!(!win_under(r"c:\x", ""));
+    }
+
+    /// 06-W6-3: every webview the app builds refuses downloads on Windows (WebView2 would save
+    /// them into Downloads with no consent); one builder without the handler fails this
+    #[test]
+    fn every_window_builder_denies_downloads_on_windows() {
+        let src = include_str!("main.rs");
+        let code = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("tests module")];
+        let builders: Vec<usize> = code.match_indices("tauri::WebviewWindowBuilder::").map(|(i, _)| i).collect();
+        assert_eq!(builders.len(), 2, "a new window builder: give it the download handler and count it here");
+        for at in builders {
+            let rest = &code[at..];
+            let end = rest.find(".build()").expect("builder without build");
+            assert!(rest[..end].contains("#[cfg(windows)]\n    let b = b.on_download(|_, _| false);"), "a window builder at byte {at} lets WebView2 download");
+        }
+    }
+
+    /// 09-F1: both webviews (page window, recorder) get the WebView2 permission gate on Windows,
+    /// and the recorder page is released only from inside it
+    #[test]
+    fn every_webview_gets_the_webview2_permission_gate() {
+        let src = include_str!("main.rs");
+        let code = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("tests module")];
+        assert!(code.contains("audiorec::install(&w);\n    // 09-F1: audiorec has no WebView2 hook; this gate answers every permission request\n    #[cfg(windows)]\n    wv2perm::install_then(&w, || {});"), "page window without the gate");
+        assert!(code.contains("#[cfg(windows)]\n    let done = {\n        let rw2 = rw.clone();\n        move || wv2perm::install_then(&rw2, done)\n    };\n    audiorec::install_then(&rw, done);"), "recorder without the gate");
+        assert_eq!(code.matches("wv2perm::install_then(&").count(), 2);
+    }
+
+    /// 09-F1: the WebView2 kinds map onto devperm kinds; an unknown kind is Unknown (denied), and
+    /// only an Allow whose grant stays out of the profile is written as ALLOW
+    #[cfg(windows)]
+    #[test]
+    fn wv2perm_kinds_and_states() {
+        use devperm::{Decision, Kind};
+        assert_eq!(wv2perm::kind(wv2perm::K_MICROPHONE), Kind::UserMedia { audio: true, video: false, display: false });
+        assert_eq!(wv2perm::kind(wv2perm::K_CAMERA), Kind::UserMedia { audio: false, video: true, display: false });
+        assert_eq!(wv2perm::kind(wv2perm::K_GEOLOCATION), Kind::Geolocation);
+        assert_eq!(wv2perm::kind(wv2perm::K_NOTIFICATIONS), Kind::Notification);
+        assert_eq!(wv2perm::kind(wv2perm::K_CLIPBOARD_READ), Kind::Clipboard);
+        for k in [0, 5, 7, 8, 9, 10, 11, 12, 99, -1] {
+            assert_eq!(wv2perm::kind(k), Kind::Unknown, "kind {k}");
+        }
+        assert_eq!(wv2perm::state(Decision::Allow, true), wv2perm::S_ALLOW);
+        assert_eq!(wv2perm::state(Decision::Allow, false), wv2perm::S_DENY, "a grant WebView2 would save is refused");
+        assert_eq!(wv2perm::state(Decision::Ask, true), wv2perm::S_DENY, "no native consent on Windows: Ask is Deny");
+        assert_eq!(wv2perm::state(Decision::Deny, true), wv2perm::S_DENY);
+        // the app window never gets the microphone, whatever the rows say
+        let d = devperm::decide("main", wv2perm::kind(wv2perm::K_MICROPHONE), devperm::DEFAULT_ROWS, false, std::time::Instant::now());
+        assert_eq!(d, Decision::Deny);
+    }
+
+    /// 09-F1: the hand-built COM handler: QueryInterface answers IUnknown and the handler IID only,
+    /// and Invoke on a request writes DENY (unit tests boot no security latch = lockdown)
+    #[cfg(windows)]
+    #[test]
+    fn wv2perm_handler_com_object_denies() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static STATE: AtomicI32 = AtomicI32::new(-1);
+        static KIND: AtomicI32 = AtomicI32::new(0);
+        unsafe extern "system" fn f_qi(_: *mut c_void, _: *const wv2perm::Guid, o: *mut *mut c_void) -> i32 {
+            unsafe { *o = std::ptr::null_mut() };
+            0x8000_4002_u32 as i32
+        }
+        unsafe extern "system" fn f_ref(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn f_unused(_: *mut c_void) -> i32 { 0x8000_4001_u32 as i32 }
+        unsafe extern "system" fn f_kind(_: *mut c_void, k: *mut i32) -> i32 {
+            unsafe { *k = KIND.load(Ordering::SeqCst) };
+            0
+        }
+        unsafe extern "system" fn f_put(_: *mut c_void, s: i32) -> i32 {
+            STATE.store(s, Ordering::SeqCst);
+            0
+        }
+        let vt: [*const c_void; 9] = [f_qi as *const c_void, f_ref as *const c_void, f_ref as *const c_void, f_unused as *const c_void,
+                                      f_kind as *const c_void, f_unused as *const c_void, f_unused as *const c_void, f_put as *const c_void, f_unused as *const c_void];
+        let mut args: *const *const c_void = vt.as_ptr();
+        let args_ptr: *mut c_void = (&mut args as *mut *const *const c_void).cast();
+
+        let h = wv2perm::new("main");
+        let hv: *mut c_void = h.cast();
+        unsafe {
+            type Qi = unsafe extern "system" fn(*mut c_void, *const wv2perm::Guid, *mut *mut c_void) -> i32;
+            type Inv = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
+            let tbl = *(hv as *const *const *const c_void);
+            let qi: Qi = std::mem::transmute(*tbl);
+            let inv: Inv = std::mem::transmute(*tbl.add(3));
+            let mut o: *mut c_void = std::ptr::null_mut();
+            assert_eq!(qi(hv, &wv2perm::IID_HANDLER, &mut o), 0);
+            assert_eq!(o, hv);
+            assert_eq!(wv2perm::put(h), 1, "QI took a reference");
+            assert_eq!(qi(hv, &wv2perm::IID_IUNKNOWN, &mut o), 0);
+            assert_eq!(wv2perm::put(h), 1);
+            assert_ne!(qi(hv, &wv2perm::IID_ARGS3, &mut o), 0);
+            assert!(o.is_null());
+            for k in [wv2perm::K_MICROPHONE, wv2perm::K_CAMERA, wv2perm::K_GEOLOCATION, wv2perm::K_NOTIFICATIONS, 8, 0] {
+                KIND.store(k, Ordering::SeqCst);
+                STATE.store(-1, Ordering::SeqCst);
+                assert_eq!(inv(hv, std::ptr::null_mut(), args_ptr), 0);
+                assert_eq!(STATE.load(Ordering::SeqCst), wv2perm::S_DENY, "kind {k}");
+            }
+            assert_ne!(inv(hv, std::ptr::null_mut(), std::ptr::null_mut()), 0, "no args: no answer");
+        }
+        assert_eq!(wv2perm::put(h), 0, "the last reference frees the handler");
+    }
+
+    /// 06-W6-7: an inherited WebView2 argument line that opens a DevTools protocol endpoint is
+    /// dropped at the top of main, before any webview environment exists; other lines stand
+    #[test]
+    fn webview2_env_cannot_open_a_debug_port() {
+        assert!(wv2_args_ok("--disable-gpu --lang=de"));
+        assert!(wv2_args_ok(""));
+        for bad in ["--remote-debugging-port=9222", "--disable-gpu  --REMOTE-DEBUGGING-PORT=0", "--remote-debugging-pipe", "--remote-allow-origins=*", "/remote-debugging-port=1"] {
+            assert!(!wv2_args_ok(bad), "{bad}");
+        }
+        let src = include_str!("main.rs");
+        let m = src.find("\nfn main() {").expect("main");
+        let mb = &src[m..m + src[m..].find("\n}\n").expect("end")];
+        let scrub = mb.find("std::env::remove_var(WV2_ARGS_VAR)").expect("main scrubs the WebView2 args");
+        assert!(scrub < mb.find("tauri::Builder").expect("builder"), "scrubbed before any webview");
+    }
+
+    /// 06-W6-6: ShellExecute runs on its own thread with COM initialised single-threaded
+    #[test]
+    fn win_shell_execute_runs_in_an_sta() {
+        let src = include_str!("main.rs");
+        let f = &src[src.find("\nfn win_shell_execute(").expect("fn")..];
+        let f = &f[..f.find("\n}\n").expect("end")];
+        assert!(f.contains("win_sta(move || unsafe { ShellExecuteW("), "ShellExecuteW only inside win_sta");
+        assert_eq!(f.matches("ShellExecuteW(").count(), 2, "declaration + the one call");
+        #[cfg(windows)]
+        {
+            #[link(name = "ole32")]
+            extern "system" {
+                fn CoInitializeEx(reserved: *mut core::ffi::c_void, coinit: u32) -> i32;
+                fn CoUninitialize();
+            }
+            // on the STA thread a second STA init answers S_FALSE (1): already, and in that mode;
+            // an MTA thread would answer RPC_E_CHANGED_MODE
+            let hr = win_sta(|| {
+                let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
+                if hr >= 0 {
+                    unsafe { CoUninitialize() };
+                }
+                (hr, std::thread::current().name().map(str::to_string))
+            })
+            .expect("sta thread");
+            assert_eq!(hr, (1, Some("os-shell-sta".to_string())));
+        }
+    }
+
+    /// 06-W6-2: types the "open" verb runs are refused, however the name is dressed up
+    #[test]
+    fn win_shell_refuses_types_that_run() {
+        for bad in ["x.lnk", "X.LNK", "x.lnk.", "x.lnk. . ", "x.url", "a.hta", "a.cpl", "a.msc", "a.scr", "a.bat", "a.cmd", "a.js", "a.vbs", "a.ps1",
+                    "a.settingcontent-ms", "a.appref-ms", "a.search-ms", "a.library-ms", "a.exe", "a.iso", "a.rdp", "a.theme", "a.txt:evil.exe"] {
+            assert!(!win_shell_ext_ok_in(bad, ""), "{bad} must be refused");
+        }
+        for ok in ["note.md", "a.pdf", "img.PNG", "Makefile", "a.txt", "folder"] {
+            assert!(win_shell_ext_ok_in(ok, ".COM;.EXE;.BAT"), "{ok} must open");
+        }
+        assert!(!win_shell_ext_ok_in("a.foo", ".COM;.EXE;.FOO"), "PATHEXT types are refused too");
+        assert!(win_shell_ext_ok_in("a.foo", ""));
+    }
+
+    /// 06-W6-5: a URL that could end or split the handler's "%1" argument is refused
+    #[test]
+    fn win_url_clean_refuses_argument_splitters() {
+        for ok in ["https://example.com/a?b=c&d=e", "http://x.example/", "mailto:a@b.example", "MAILTO:a@b.example?subject=x%20y"] {
+            assert!(win_url_clean(ok), "{ok} must pass");
+        }
+        for bad in ["mailto:a\" /a \"C:\\Users\\v\\secret.txt", "https://x.example/\"a", "https://x.example/ a", "mailto:a@b\t", "https://x.example/\u{7}",
+                    "https://", "search-ms:query=x", "file:////host/s", "", "ms-settings:"] {
+            assert!(!win_url_clean(bad), "{bad:?} must be refused");
+        }
+    }
+
+    /// 06-W6-1 / 06-W6-2: on Windows the shell ops refuse UNC/device names (before any filesystem
+    /// call), every scheme but http(s)/mailto, and vault files of a type that runs
+    #[cfg(windows)]
+    #[test]
+    fn win_shell_gate_refuses_unc_schemes_and_runners() {
+        let d = std::env::temp_dir().join(format!("os-w6-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("x.lnk"), b"L").unwrap();
+        fs::write(d.join("note.md"), b"# n").unwrap();
+        let root = d.canonicalize().unwrap();
+        for (op, t) in [("path", r"\\203.0.113.7\x\y"), ("reveal", r"\\203.0.113.7\x\y"), ("path", r"\\?\UNC\h\s\y"), ("path", r"\\.\pipe\x"), ("path", "//203.0.113.7/x/y"),
+                        ("path", r"\\h@80\dav\y"), ("vault", r"\\h\s\y"), ("path", "x.lnk"), ("vault", "x.lnk"), ("path", "note.md:s"),
+                        ("external", "search-ms:query=x&crumb=location:\\\\h\\s"), ("external", "ms-settings:"), ("external", "file:////203.0.113.7/x/y"),
+                        ("external", r"C:\x\y.bat"), ("external", "mailto:a\" /a \"C:\\x")] {
+            assert!(win_shell_gate(&root, op, t).is_err(), "{op} {t} must be refused");
+        }
+        for (op, t) in [("path", "note.md"), ("vault", "note.md"), ("reveal", "note.md"), ("external", "https://example.com/"), ("external", "mailto:a@b.example")] {
+            assert!(win_shell_gate(&root, op, t).is_ok(), "{op} {t} must pass the gate");
+        }
+        assert!(win_exec_target_ok(&root.join("x.lnk").to_string_lossy()).is_err());
+        assert!(win_exec_target_ok(r"\\h\s\note.md").is_err());
+        assert!(win_exec_target_ok(&root.join("note.md").to_string_lossy()).is_ok());
+        let _ = fs::remove_dir_all(&d);
+        let src = include_str!("main.rs");
+        let sh = &src[src.find(concat!("async fn ", "desk_shell(")).unwrap()..];
+        let (g, p) = (sh.find("win_shell_gate(&root, &op, &target)?").expect("gate"), sh.find("desk_proc::shell_prepare(").expect("prepare"));
+        assert!(g < p, "the Windows gate runs before shell_prepare canonicalizes anything");
+        assert!(sh.contains("win_exec_target_ok(&t.arg)?;"), "re-checked at exec");
+    }
+
 
     /// vaultarg README §1: flags skipped, first non-flag is the candidate,
     /// extra non-flags are noted, no args -> no candidate
@@ -9812,9 +18683,18 @@ mod tests {
 
     /// vaultarg README §3-§5: canonical dir ok (incl. spaces+unicode and `..`);
     /// missing / file / denied / empty / non-UTF-8 rejected and NOTHING created
+    #[cfg(unix)]
     #[test]
     fn vaultarg_resolve_rules() {
-        let root = tmp_vault("vaultarg");
+        let mut root = tmp_vault("vaultarg");
+        // a $TMPDIR under a dot directory (e.g. ~/.tmp) is itself not allowed as a vault (S4):
+        // the rules under test need an allowed parent, so fall back to /tmp there
+        if !picker_allows(&fs::canonicalize(&root).unwrap()) {
+            let _ = fs::remove_dir_all(&root);
+            root = PathBuf::from("/tmp").join(format!("opensidian-vaultarg-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+        }
         let sp = root.join("my vault ünï 🗒");
         fs::create_dir_all(&sp).unwrap();
         let canon = fs::canonicalize(&sp).unwrap();
@@ -9837,6 +18717,39 @@ mod tests {
             assert_eq!(resolve_vault_arg(bad), Err("not valid UTF-8".into()));
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Windows: an argv vault (open in new window, switch) is the canonical directory in its
+    /// plain form, the form the picker records, so one vault is one recent entry; every key that
+    /// canonicalizes on its own (trust, window record) is the same for both forms
+    #[cfg(windows)]
+    #[test]
+    fn vaultarg_on_windows_is_canonical_without_the_verbatim_prefix() {
+        let root = tmp_vault("vaultarg-win");
+        let sp = root.join("my vault ünï");
+        fs::create_dir_all(&sp).unwrap();
+        let canon = fs::canonicalize(&sp).unwrap();
+        assert!(canon.to_string_lossy().starts_with(r"\\?\"), "canonicalize is verbatim here: {}", canon.display());
+        let got = resolve_vault_arg(sp.join("..").join("my vault ünï").as_os_str()).unwrap();
+        assert!(!got.to_string_lossy().starts_with(r"\\?\"), "{}", got.display());
+        assert_eq!(fs::canonicalize(&got).unwrap(), canon, "the same directory");
+        assert_eq!(winsize_key(&got), winsize_key(&canon));
+        assert_eq!(plugins::trust_key(&got).path, plugins::trust_key(&canon).path);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// the recent list as shown: a vault an older build recorded in both forms is shown once,
+    /// plain, at its newest place; other entries keep their order
+    #[test]
+    fn recent_list_shows_each_vault_once() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        #[cfg(windows)]
+        assert_eq!(
+            recent_shown(l(&[r"\\?\D:\notes", r"C:\Users\me\v", r"D:\notes", r"\\?\UNC\h\s\v"])),
+            l(&[r"D:\notes", r"C:\Users\me\v", r"\\h\s\v"])
+        );
+        assert_eq!(recent_shown(l(&["/a", "/b", "/a"])), l(&["/a", "/b"]));
+        assert_eq!(recent_shown(l(&["/a", "/b"])), l(&["/a", "/b"]), "an ordinary list is unchanged");
     }
 
     /// S5: a 33 MiB sparse note is skipped by the walk and unreadable
@@ -9885,6 +18798,7 @@ mod tests {
     /// worked and the edit was gone. A refused write must reach the caller.
     /// Read-only vault dir = a real refusal (write_atomic must create a
     /// sibling temp in it), not a deleted file, which is a different path.
+    #[cfg(unix)]
     #[test]
     fn lw_link_mention_surfaces_a_refused_write() {
         use std::os::unix::fs::PermissionsExt;
@@ -9930,6 +18844,7 @@ mod tests {
     /// sibling-temp + fsync + rename, not a truncating open. rename(2)
     /// installs a NEW inode over the name; a truncating write keeps the old
     /// one — that identity IS the window where a crash leaves a short file.
+    #[cfg(unix)]
     #[test]
     fn f3_note_write_is_sibling_temp_rename_not_a_truncating_open() {
         use std::os::unix::fs::MetadataExt;
@@ -10257,7 +19172,7 @@ mod tests {
 
     /* ---- R31 drop-to-attach (feedback #18) -----------------------------
        These hammer `attach_drop`, the ONE function the drop handler wraps.
-       The wry/GTK -> WindowEvent::DragDrop transport is NOT unit-testable (it
+       The GTK -> xdnd.rs transport is NOT unit-testable (its decision, xdnd::claim, is: it
        needs a display and a second X client); the release-mandatory gate phase
        `osdrop` drags a real file from a real XDND source with real pointer
        input. Faking a DOM drag event here would test a path production lacks. */
@@ -10299,6 +19214,105 @@ mod tests {
         let _ = fs::remove_dir_all(&srcd);
     }
 
+    /// the vault's entries (names), sorted: "the attachment folder is unchanged"
+    fn vault_names(root: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    /// #280: attach_files no longer takes a path. A path the page names (no drop registered
+    /// it) is refused: nothing lands in the vault and the source (an image, which a drop
+    /// would MOVE) and a PDF (which a drop would copy) both stay exactly where they were.
+    #[test]
+    fn attach_ticket_refuses_a_raw_path_and_touches_nothing() {
+        let (root, srcd) = drop_vault("tk-raw");
+        let img = src_file(&srcd, "secret.png", b"\x89PNG\r\n\x1a\nSECRET");
+        let pdf = src_file(&srcd, "secret.pdf", b"%PDF-1.4\nSECRET");
+        let before = vault_names(&root);
+        for raw in [img.to_string_lossy().to_string(), format!("file://{}", img.display()), pdf.to_string_lossy().to_string(), String::new()] {
+            let e = attach_ticket(&root, "Note", "main", &raw).unwrap_err();
+            assert!(e.contains("not a path"), "{raw:?} -> {e}");
+        }
+        assert_eq!(fs::read(&img).unwrap(), b"\x89PNG\r\n\x1a\nSECRET", "the image source must stay in place");
+        assert_eq!(fs::read(&pdf).unwrap(), b"%PDF-1.4\nSECRET", "the pdf source must stay in place");
+        assert_eq!(vault_names(&root), before, "the attachment folder (vault root) must be unchanged");
+        assert_eq!(fs::read_to_string(root.join("Note.md")).unwrap(), "# Note\n\nEND\n");
+        // an id-shaped string nobody minted is refused the same way
+        let e = attach_ticket(&root, "Note", "main", &"0".repeat(32)).unwrap_err();
+        assert!(e.contains("unknown"), "{e}");
+        assert!(img.exists() && pdf.exists());
+        assert_eq!(vault_names(&root), before);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&srcd);
+    }
+
+    /// #280: a REAL drop (what xdnd mints) still imports exactly as before — the image is
+    /// MOVED, the pdf COPIED — and the same ticket is refused on its second use
+    #[test]
+    fn a_dropped_ticket_imports_once_and_is_refused_on_reuse() {
+        let (root, srcd) = drop_vault("tk-real");
+        let img = src_file(&srcd, "cat.png", b"\x89PNG\r\n\x1a\nCAT");
+        let pdf = src_file(&srcd, "doc.pdf", b"%PDF-1.4\nDOC");
+        let o = xdnd::offer("main", &[img.clone(), pdf.clone()]).expect("urandom");
+        assert_eq!(o.names, vec!["cat.png", "doc.pdf"]);
+        let a = attach_ticket(&root, "Note", "main", &o.ticket).unwrap();
+        assert_eq!(a.text, "![[cat.png]]\n![[doc.pdf]]");
+        assert_eq!(a.copied, vec!["cat.png".to_string(), "doc.pdf".to_string()]);
+        assert!(!img.exists(), "osdrop: a dropped image is still MOVED");
+        assert_eq!(fs::read(&pdf).unwrap(), b"%PDF-1.4\nDOC", "pdfdrop: a dropped pdf is still COPIED");
+        assert_eq!(fs::read(root.join("cat.png")).unwrap(), b"\x89PNG\r\n\x1a\nCAT");
+        // reuse: refused, nothing new in the vault, the (re-seeded) source untouched
+        let img2 = src_file(&srcd, "cat.png", b"\x89PNG\r\n\x1a\nCAT2");
+        let before = vault_names(&root);
+        let e = attach_ticket(&root, "Note", "main", &o.ticket).unwrap_err();
+        assert!(e.contains("already used"), "{e}");
+        assert_eq!(vault_names(&root), before);
+        assert_eq!(fs::read(&img2).unwrap(), b"\x89PNG\r\n\x1a\nCAT2");
+        // another window cannot spend this window's drop
+        let o2 = xdnd::offer("main", std::slice::from_ref(&img2)).expect("urandom");
+        assert!(attach_ticket(&root, "Note", "other", &o2.ticket).unwrap_err().contains("another window"));
+        assert!(img2.exists());
+        assert_eq!(vault_names(&root), before);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&srcd);
+    }
+
+    /// #280: an expired ticket is refused and moves nothing (the table's own clock is
+    /// unit-tested in dropticket.rs; here the refusal is checked end to end through
+    /// attach_ticket with a ticket minted TTL ago)
+    #[test]
+    fn an_expired_ticket_is_refused_end_to_end() {
+        let (root, srcd) = drop_vault("tk-exp");
+        let img = src_file(&srcd, "old.png", b"\x89PNG\r\n\x1a\nOLD");
+        let then = std::time::Instant::now().checked_sub(dropticket::TTL + std::time::Duration::from_secs(1));
+        let Some(then) = then else { return }; // a monotonic clock younger than the TTL: nothing to test
+        let k = dropticket::mint_at_for_test("main", std::slice::from_ref(&img), then);
+        let before = vault_names(&root);
+        let e = attach_ticket(&root, "Note", "main", &k).unwrap_err();
+        assert!(e.contains("expired"), "{e}");
+        assert_eq!(fs::read(&img).unwrap(), b"\x89PNG\r\n\x1a\nOLD");
+        assert_eq!(vault_names(&root), before);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&srcd);
+    }
+
+    /// #280: the typed "Insert attachment" path asks natively first; the question names the
+    /// path and the move, and its title is the one the harness finds the dialog by
+    #[test]
+    fn the_typed_attach_question_names_the_path_and_the_move() {
+        let t = consent::attach_text("/home/u/Pictures/a.png", "Note");
+        assert!(t.contains("\"/home/u/Pictures/a.png\""), "{t}");
+        assert!(t.contains("MOVED"), "{t}");
+        assert_eq!(consent::ATTACH_TITLE, "opensidian: attach file?");
+        let src = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+        let i = src.find("async fn attach_typed(").expect("attach_typed");
+        let body = &src[i..i + src[i..].find("\n}\n").unwrap()];
+        let ask = body.find("consent::ask(").expect("attach_typed must ask natively");
+        let att = body.find("attach_drop(").expect("attach_typed attaches");
+        assert!(ask < att, "the question comes BEFORE the attach");
+    }
+
     /// R31.4 + S5: three drops of the SAME name give `cat.png`, `cat 1.png`,
     /// `cat 2.png` (Obsidian's convention, verified against 1.13.7), and the
     /// earlier files are BYTE-IDENTICAL afterwards. A drop that overwrites a
@@ -10326,6 +19340,7 @@ mod tests {
     /// S1: a file manager can hand us anything. A symlink is REFUSED, not
     /// followed (following it is how a drop reads /etc/shadow into the vault),
     /// and so is a directory, a fifo and a path that is simply gone.
+    #[cfg(unix)]
     #[test]
     fn drop_refuses_symlink_dir_fifo_and_missing_sources() {
         use std::os::unix::fs::symlink;
@@ -10369,11 +19384,12 @@ mod tests {
     /// never content-sniffed. svg included: Obsidian renders it after sanitizing,
     /// we have no sanitizer (R29.8). pdfdrop: .pdf IS attachable now, but only
     /// when the bytes start with %PDF- — this png-bodied doc.pdf is a mismatch.
+    #[cfg(unix)]
     #[test]
     fn drop_refuses_everything_outside_img_types() {
         let (root, srcd) = drop_vault("drop-ext");
         let mut paths = Vec::new();
-        for n in ["doc.pdf", "arch.zip", "vec.svg", "pic.bmp", "note.md", "noext", "script.png.sh"] {
+        for n in ["doc.pdf", "arch.zip", "page.html", "pic.bmp", "note.md", "noext", "script.png.sh"] {
             paths.push(src_file(&srcd, n, b"\x89PNGdisguised-as-an-image"));
         }
         let a = attach_drop(&root, "Note", &paths).unwrap();
@@ -10466,6 +19482,7 @@ mod tests {
     /// Threat: vault/attachments -> /home/user, and every drop writes there.
     /// The positive control (a real subfolder works, and the link is still the
     /// BASENAME, which resolves by suffix) is in the same test on purpose.
+    #[cfg(unix)]
     #[test]
     fn drop_refuses_a_destination_that_leaves_the_vault() {
         use std::os::unix::fs::symlink;
@@ -10518,6 +19535,7 @@ mod tests {
         v.sort();
         v
     }
+    #[cfg(unix)]
     fn dev_of(p: &Path) -> u64 {
         use std::os::unix::fs::MetadataExt;
         fs::metadata(p).unwrap().dev()
@@ -10532,6 +19550,7 @@ mod tests {
 
     /// the two roads, each proven by WHICH road it took, not just by the result
     #[test]
+    #[cfg(target_os = "linux")] // the second filesystem is /dev/shm (tmpfs)
     fn osdrop_import_moves_by_link_on_one_fs_and_by_verified_copy_across() {
         let (root, srcd) = drop_vault("osd-roads");
         assert_eq!(dev_of(&root), dev_of(&srcd), "fixture: vault and source dir must share a filesystem");
@@ -10558,6 +19577,7 @@ mod tests {
 
     /// THE crash-safety criterion: a fault before the final rename, on both roads
     #[test]
+    #[cfg(target_os = "linux")] // the second filesystem is /dev/shm (tmpfs)
     fn osdrop_injected_failure_before_commit_leaves_source_intact_and_no_partial_file() {
         let shm = shm_src("osd-crash");
         // (road, fault point, source dir is another fs?, force the copy road on one fs?)
@@ -10624,6 +19644,7 @@ mod tests {
     /// a refused type is never touched, and a collision on the cross-fs road
     /// gets a new name without overwriting
     #[test]
+    #[cfg(target_os = "linux")] // the second filesystem is /dev/shm (tmpfs)
     fn osdrop_refused_untouched_and_crossfs_collision_renames() {
         let (root, _srcd) = drop_vault("osd-ref");
         let shm = shm_src("osd-ref");
@@ -10650,6 +19671,7 @@ mod tests {
     /// same type; collisions take `stem N.pdf` (stock: `recon-a 1.pdf`) and never
     /// overwrite.
     #[test]
+    #[cfg(target_os = "linux")] // the second filesystem is /dev/shm (tmpfs)
     fn pdfdrop_copies_a_pdf_on_both_filesystems_and_indexes_it() {
         let (root, srcd) = drop_vault("pdfd-ok");
         let body = pdf::tests::mini_pdf(2);
@@ -10700,6 +19722,7 @@ mod tests {
     /// vault gains nothing (no temp either). A file shorter than the magic is a
     /// mismatch, not a read error.
     #[test]
+    #[cfg(target_os = "linux")] // the second filesystem is /dev/shm (tmpfs)
     fn pdfdrop_refuses_a_pdf_whose_bytes_are_not_pdf() {
         let (root, srcd) = drop_vault("pdfd-magic");
         let shm = shm_src("pdfd-magic");
@@ -10798,6 +19821,26 @@ mod tests {
         assert_eq!(pdf_frag("page=9999999"), (1, None));
     }
 
+    /// #116: `![[x.webm]]` / `![](x.mp3)` -> ONE empty audio-embed span (the target escaped, never a
+    /// minted path: ui/editor.js resolves it against the media list); anchors, plain links, remote
+    /// URLs and non-audio extensions stay what they were.
+    #[test]
+    fn audio_embeds_render_one_empty_span_both_syntaxes() {
+        let imgs: Vec<String> = ["pic.png"].iter().map(|s| s.to_string()).collect();
+        let r = |md: &str| render_with(md, &[], &imgs, true);
+        let span = |t: &str, alt: &str| format!(
+            "<span class=\"internal-embed media-embed audio-embed\" data-target=\"{t}\" data-alt=\"{alt}\"></span>");
+        assert!(r("![[Recording 20261115074400.webm]]").contains(&span("Recording 20261115074400.webm", "Recording 20261115074400.webm")), "{}", r("![[Recording 20261115074400.webm]]"));
+        assert!(r("![[sub/a.MP3|my alias]]").contains(&span("sub/a.MP3", "my alias")));
+        assert!(r("![](a.ogg)").contains(&span("a.ogg", "")));
+        assert_eq!(audio_html("\"><img src=x>.flac", "a&b"), span("&quot;&gt;&lt;img src=x&gt;.flac", "a&amp;b"));
+        for md in ["[[a.webm]]", "![[a.webm#t=3]]", "![](https://x.test/a.mp3)", "![[a.mp4]]", "![[.webm]]"] {
+            assert!(!r(md).contains("audio-embed"), "{md}: {}", r(md));
+        }
+        assert!(r("![[pic.png]]").contains("<img class=\"vimg\""));
+        assert!(is_audio_target("x.WAV") && is_audio_target("r.3gp") && !is_audio_target("x.webm.md"));
+    }
+
     #[test]
     fn drop_handles_multi_file_empty_and_noteless_drops() {
         let (root, srcd) = drop_vault("drop-multi");
@@ -10852,36 +19895,42 @@ mod tests {
         assert_eq!(ix.images(), ["abe.png", "zed.png"], "sorted, deduped");
         assert_eq!(ix.images(), Index::build(&root).images(), "== a fresh walk");
         // and the resolver the renderers use finds it
-        assert!(image_html(ix.images(), "zed.png", "").contains("opensidian-img://localhost/zed.png"));
+        assert!(image_html(ix.images(), "zed.png", "").contains(&custom_scheme_url(IMG_SCHEME, "zed.png")));
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&srcd);
     }
 
     /// R31.1 THE WIRING IS A STRING, and a string drifts. Rust emits
-    /// DROP_EVENT from the WindowEvent::DragDrop handler; ui/main.js listens
-    /// for that exact name and calls `attach_files`. Rename either end and the
-    /// feature dies in total silence — the build is still green, the tests are
+    /// DROP_EVENT from the window's drop transport (xdnd.rs since #51); ui/main.js
+    /// listens for that exact name and calls `attach_files`. Rename either end and
+    /// the feature dies in total silence — the build is still green, the tests are
     /// still green, and a drop simply does nothing. Nothing else in this repo
     /// would notice, because ui/ is not a cargo input (docs/features.md trap).
     ///
-    /// It also pins the handler as a PASS-THROUGH, which is the structural
+    /// It also pins the transport as a PASS-THROUGH, which is the structural
     /// claim the whole design rests on: the unit tests reach the behaviour
-    /// (`attach_drop`) directly, and the transport is the gate phase osdrop's,
-    /// so a handler with behaviour would be behaviour no unit test reaches.
-    /// A handler that grows a body fails this test at 9 lines.
+    /// (`attach_drop`, `xdnd::claim`) directly, and the transport is the gate
+    /// phases' (osdrop, droplink), so no file I/O or policy may live in it.
+    /// And #51: Tauri's own handler must stay OFF (it swallowed every link drag),
+    /// so WindowEvent::DragDrop is not handled at all any more.
     #[test]
     fn the_drop_handler_is_a_pass_through_and_the_ui_listens_for_the_same_name() {
         let src = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+        let xd = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/xdnd.rs")).unwrap();
         let ui = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../ui/main.js")).unwrap();
         let lines: Vec<&str> = src.lines().collect();
-        let i = lines.iter().position(|l| l.contains(".on_window_event(")).expect("no OS drop is wired at all");
+        let i = lines.iter().position(|l| l.contains("fn page_window(")).expect("no app window builder");
+        let j = i + lines[i..].iter().position(|l| l == &"}").expect("unterminated page_window");
+        let pw = &lines[i..=j];
+        assert!(pw.iter().any(|l| l.contains(".disable_drag_drop_handler()")), "#51: Tauri's drop handler must be off for the app window");
+        assert!(pw.iter().any(|l| l.contains("xdnd::attach(&w)")), "the app window must get the xdnd transport");
+        let i = lines.iter().position(|l| l.contains(".on_window_event(")).expect("no window event handler");
         let j = i + lines[i..].iter().position(|l| l.trim() == "})").expect("unterminated handler");
-        let body = &lines[i..=j];
-        assert!(body.len() <= 8, "the drop handler is {} lines: it is meant to be a pass-through", body.len());
-        assert!(body.iter().any(|l| l.contains("WindowEvent::DragDrop")), "the handler must be the REAL OS drop event");
-        assert!(body.iter().any(|l| l.contains("emit(DROP_EVENT")), "the handler must forward under the shared name");
-        for forbidden in ["fs::", "copy", "canonicalize", "if !", "unwrap()"] {
-            assert!(!body.iter().any(|l| l.contains(forbidden)), "policy or I/O ({forbidden}) leaked into the drop handler");
+        assert!(!lines[i..=j].iter().any(|l| l.contains("DragDrop")), "#51: a WindowEvent::DragDrop handler is dead code (Tauri's handler is off)");
+        let code: Vec<&str> = xd.split("#[cfg(test)]").next().unwrap().lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        assert!(code.iter().any(|l| l.contains("emit(crate::DROP_EVENT")), "the transport must forward under the shared name");
+        for forbidden in ["fs::", "File::", "copy(", "canonicalize", "invoke"] {
+            assert!(!code.iter().any(|l| l.contains(forbidden)), "policy or I/O ({forbidden}) leaked into the drop transport");
         }
         assert_eq!(DROP_EVENT, "drop-files");
         assert!(ui.contains(&format!("listen(\"{DROP_EVENT}\"")), "ui/main.js must listen for the name Rust emits");
@@ -10890,6 +19939,20 @@ mod tests {
     }
 
     // ---------- R33 frameless window ----------
+    /// #444: maximized / fullscreen refuse every RESIZE direction, never a move; a
+    /// restored window refuses nothing.
+    #[test]
+    fn a_maximized_or_fullscreen_window_refuses_resize_not_move() {
+        for d in ["n", "s", "e", "w", "ne", "nw", "se", "sw"] {
+            assert!(resize_blocked(d, true, false), "maximized must refuse {d}");
+            assert!(resize_blocked(d, false, true), "fullscreen must refuse {d}");
+            assert!(!resize_blocked(d, false, false), "restored must allow {d}");
+        }
+        for (m, f) in [(true, false), (false, true), (true, true), (false, false)] {
+            assert!(!resize_blocked("move", m, f), "a move is never refused (max={m} full={f})");
+        }
+    }
+
     /// The gesture math is the whole resize/move behaviour, and it is pure:
     /// anchor rect + cursor delta -> new outer rect. Every edge and corner is
     /// here because "resizable from every edge and corner" is the acceptance
@@ -10920,6 +19983,17 @@ mod tests {
         assert_eq!(y + h, 750.0, "the south edge never moved");
         let c = gesture_rect("se", r, -5000.0, -5000.0).unwrap();
         assert_eq!(c, (100.0, 50.0, WIN_MIN_W, WIN_MIN_H), "an SE clamp leaves the origin alone");
+    }
+
+    /// macOS and Windows hand EVERY press to the system (Snap, Snap Layouts, drag-to-top
+    /// maximise on Windows), whatever the Linux probe's defaults would pick there;
+    /// Linux keeps exactly the measured path.
+    #[test]
+    fn macos_and_windows_hand_every_drag_to_the_system() {
+        for measured in ["none", "wm", "wayland"] {
+            let want = if cfg!(any(target_os = "macos", windows)) { "wm" } else { measured };
+            assert_eq!(drag_path_here(measured), want, "measured {measured}");
+        }
     }
 
     /// R33.6b THE PATH CHOICE, as a pure function so it is testable without a
@@ -11182,6 +20256,25 @@ fn vb_probe() -> Option<String> {
         errno,
         if errno == 13 { " (EACCES)" } else { "" }
     );
+    // #504: OPENSIDIAN_VBPROBE_WRITE=<file> also tries to CREATE <file> (removed again when it
+    // worked) and logs the errno — the write half of the confinement proof (stderr only)
+    if let Some(w) = std::env::var_os("OPENSIDIAN_VBPROBE_WRITE").filter(|w| !w.is_empty()) {
+        let w = std::path::PathBuf::from(w);
+        let we = match fs::OpenOptions::new().write(true).create_new(true).open(&w) {
+            Ok(_) => {
+                let _ = fs::remove_file(&w);
+                0
+            }
+            Err(e) => e.raw_os_error().unwrap_or(-1),
+        };
+        eprintln!(
+            "[vbprobe] pid={} create {}: errno {}{}",
+            std::process::id(),
+            w.display(),
+            we,
+            if we == 13 { " (EACCES)" } else { "" }
+        );
+    }
     Some(errno.to_string())
 }
 /// the reference-name goal, criterion 3 — the [nob:] user-facing-string census
@@ -11198,6 +20291,81 @@ fn nob_probe() -> bool {
 #[tauri::command]
 fn psg_probe() -> bool {
     std::env::var("OPENSIDIAN_PSGPROBE").as_deref() == Ok("1")
+}
+
+/// #293 (audit F-7): no bind without the fail-closed decision — SOURCE SHAPE, since the
+/// refusal itself (a kernel that cannot enforce) is not reachable from a unit test
+#[cfg(test)]
+mod ll293_tests {
+    /// main.rs without its #[cfg(test)] modules: what ships
+    fn prod_src() -> String {
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+        let mut out = String::new();
+        let mut rest = src.as_str();
+        while let Some(i) = rest.find("#[cfg(test)]\nmod ") {
+            let eol = i + rest[i + 13..].find('\n').expect("line end") + 13;
+            if !rest[i..eol].ends_with('{') {
+                // `mod x;` — a file module, nothing inline to cut
+                out.push_str(&rest[..eol]);
+                rest = &rest[eol..];
+                continue;
+            }
+            out.push_str(&rest[..i]);
+            let end = rest[i..].find("\n}\n").expect("test module end");
+            rest = &rest[i + end + 3..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn body<'a>(src: &'a str, sig: &str) -> &'a str {
+        let i = src.find(sig).unwrap_or_else(|| panic!("{sig}"));
+        &src[i..i + src[i..].find("\n}\n").expect("end")]
+    }
+
+    const DECIDE: &str = "sandbox::boot_may_bind(sandbox::landlock_enabled(), sandbox::outcome())";
+
+    #[test]
+    fn ll293_main_consults_the_decision_between_enforce_and_the_boot_bind() {
+        let src = prod_src();
+        let m = body(&src, "\nfn main() {");
+        let enforce = m.find("sandbox::record(sandbox::enforce(p))").expect("enforce's answer is recorded");
+        let decide = m.find(DECIDE).expect("main consults boot_may_bind");
+        let refuse = m.find("sandbox::refuse_and_exit(&why, p)").expect("a refusal exits");
+        let bind = m.find("bind_vault_boot_after(&vault, p, &vaultlock::env_lock_dir(), restart)").expect("boot bind");
+        assert!(enforce < decide && decide < refuse && refuse < bind, "enforce -> decide -> refuse -> bind");
+        assert_eq!(m.matches("bind_vault_boot_after(").count(), 1, "one boot bind");
+        assert_eq!(m.matches("sandbox::enforce(").count(), 1, "one enforce, its answer recorded");
+    }
+
+    #[test]
+    fn ll293_every_bind_goes_through_claim_vault_which_decides_first() {
+        let src = prod_src();
+        let c = body(&src, "\nfn claim_vault(");
+        let decide = c.find(DECIDE).expect("claim_vault consults boot_may_bind");
+        for later in ["vaultlock::acquire_in(", "v.root.set(", "builtins::seed_and_record(", "ensure_app_json("] {
+            assert!(decide < c.find(later).unwrap_or_else(|| panic!("{later}")), "{later} before the sandbox decision");
+        }
+        let first = c.lines().skip(2).map(str::trim).find(|t| !t.is_empty() && !t.starts_with("//")).expect("a statement");
+        assert!(first.starts_with("if let sandbox::BootBind::Refuse(why) = sandbox::boot_may_bind("), "the decision is the first statement: {first}");
+        // the root is assigned in claim_vault only, and claim_vault is called by the two binders only
+        assert_eq!(src.matches(".root.set(").count(), 1, "one place assigns a vault root");
+        assert_eq!(src.matches("claim_vault(").count(), 3, "definition + bind_vault_locked + bind_vault_boot");
+        assert!(body(&src, "\nfn bind_vault_locked(").contains("claim_vault(v, p, lock_dir)?;"));
+        assert!(body(&src, "\nfn bind_vault_boot(").contains("claim_vault(v, p, lock_dir)?;"));
+        // and nothing else in main.rs consults or skips it
+        assert_eq!(src.matches("boot_may_bind(").count(), 2, "main() and claim_vault");
+        for f in ["sandbox.rs", "spawn.rs", "spawner.rs", "security.rs"] {
+            let s = std::fs::read_to_string(format!("{}/src/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            assert!(!s.contains(".root.set("), "{f} assigns a vault root");
+        }
+    }
+
+    #[test]
+    fn ll293_security_get_reports_the_sandbox_state() {
+        let src = prod_src();
+        assert!(body(&src, "\nfn security_get(").contains("r[\"sandbox\"] = sandbox::state_json();"));
+    }
 }
 
 /* vaultbleed (operator 2026-10-03, SEVERE): "i see tags from another vault in
@@ -11222,7 +20390,7 @@ mod vaultbleed_tests {
         root
     }
     fn vault_at(p: &Path) -> Arc<Vault> {
-        let v = Arc::new(Vault { root: OnceLock::new(), index: Mutex::new(Index::default()), lock: OnceLock::new(), seed: Mutex::new(None) });
+        let v = Arc::new(Vault { root: OnceLock::new(), index: Arc::new(Mutex::new(Index::default())), lock: OnceLock::new(), seed: Arc::new(Mutex::new(None)) });
         bind_vault(&v, p).unwrap();
         v
     }
@@ -11280,6 +20448,7 @@ mod vaultbleed_tests {
 
     /* census C4: a fresh vault gets `.obsidian/app.json` = `{}`; an existing
        one (or a symlink in its place) is never rewritten or followed. */
+    #[cfg(unix)]
     #[test]
     fn vault_init_creates_app_json_only_when_absent() {
         let a = mk("appjson-fresh", &[("n", "x\n")]);
@@ -11307,9 +20476,9 @@ mod vaultbleed_tests {
         // an index; a second spelling of the path keys the same lock.
         let a = mk("dup-a", &[("onlyA-note", "seed #onlyA\n")]);
         let locks = std::env::temp_dir().join(format!("opensidian-vb-locks-{}", std::process::id()));
-        let v1 = Vault { root: OnceLock::new(), index: Mutex::new(Index::default()), lock: OnceLock::new(), seed: Mutex::new(None) };
+        let v1 = Vault { root: OnceLock::new(), index: Arc::new(Mutex::new(Index::default())), lock: OnceLock::new(), seed: Arc::new(Mutex::new(None)) };
         bind_vault_locked(&v1, &a, &locks).expect("first backend binds");
-        let v2 = Vault { root: OnceLock::new(), index: Mutex::new(Index::default()), lock: OnceLock::new(), seed: Mutex::new(None) };
+        let v2 = Vault { root: OnceLock::new(), index: Arc::new(Mutex::new(Index::default())), lock: OnceLock::new(), seed: Arc::new(Mutex::new(None)) };
         let alias = a.join("..").join(a.file_name().unwrap());
         match bind_vault_locked(&v2, &alias, &locks) {
             Err(BindErr::Lock(vaultlock::LockErr::Busy(_))) => {}
@@ -11337,6 +20506,54 @@ mod vaultbleed_tests {
             }
         }
         assert!(cur_vault(&v2).is_some(), "the second backend owns the vault once the first is gone");
+        let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&locks));
+    }
+
+    #[test]
+    fn boot_bind_builds_the_index_off_the_main_thread_with_the_same_answers() {
+        // issue #106: bind_vault_boot hands the walk + index to a worker that
+        // holds the index and seed locks before the bind returns, so a reader
+        // right after it blocks until the build is in — never an empty or
+        // partial index — and gets exactly what the synchronous bind builds.
+        // 600 notes: above read_parse_all's 256-note threshold (parallel path).
+        let files: Vec<(String, String)> = (0..600)
+            .map(|i| (format!("n{i:03}"), format!("# n{i:03}\nsee [[n{:03}]] #t{}\n", (i + 1) % 600, i % 7)))
+            .collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let a = mk("boot-a", &refs);
+        let locks = std::env::temp_dir().join(format!("opensidian-vb-bootlocks-{}", std::process::id()));
+        let sync = Vault { root: OnceLock::new(), index: Arc::new(Mutex::new(Index::default())), lock: OnceLock::new(), seed: Arc::new(Mutex::new(None)) };
+        bind_vault_locked(&sync, &a, &locks).expect("sync bind");
+        let want_notes = cur_notes(&sync);
+        let want_bl = sync.index.lock().unwrap().backlinks("n005");
+        let want_seed = sync.seed.lock().unwrap().clone().expect("sync seed");
+        drop(sync); // free the vault's flock for the boot bind
+        let boot = Vault { root: OnceLock::new(), index: Arc::new(Mutex::new(Index::default())), lock: OnceLock::new(), seed: Arc::new(Mutex::new(None)) };
+        let t0 = std::time::Instant::now();
+        loop {
+            match bind_vault_boot(&boot, &a, &locks) {
+                Err(BindErr::Lock(vaultlock::LockErr::Busy(_))) if t0.elapsed().as_secs() < 3 => {
+                    std::thread::sleep(std::time::Duration::from_millis(25))
+                }
+                r => {
+                    r.expect("boot bind");
+                    break;
+                }
+            }
+        }
+        assert_eq!(cur_vault(&boot).as_deref(), Some(a.as_path()), "the root is claimed synchronously");
+        assert_eq!(want_notes.len(), 600);
+        assert_eq!(cur_notes(&boot), want_notes, "the first reader sees the whole index");
+        assert_eq!(boot.index.lock().unwrap().backlinks("n005"), want_bl);
+        assert_eq!(boot.seed.lock().unwrap().clone().expect("boot seed"), want_seed, "the watcher baseline is set too");
+        // the claim stays synchronous: a second backend is still refused at bind time
+        let other = Vault { root: OnceLock::new(), index: Arc::new(Mutex::new(Index::default())), lock: OnceLock::new(), seed: Arc::new(Mutex::new(None)) };
+        match bind_vault_boot(&other, &a, &locks) {
+            Err(BindErr::Lock(vaultlock::LockErr::Busy(_))) => {}
+            r => panic!("second boot bind on an open vault must be Busy, got {r:?}"),
+        }
+        assert!(cur_vault(&other).is_none());
+        drop(boot);
         let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&locks));
     }
 
@@ -11393,6 +20610,92 @@ mod vaultbleed_tests {
         let _ = fs::remove_dir_all(&a);
     }
 
+    /* Bases P2 (SPEC §4.5, §3 D-5, BASES-SEM-13/14/41): external writes of a
+       .base and of other non-note files reach the UI in `files` (paths WITH
+       the extension), never in the note lists; a rename is one event; a
+       symlinked file is never listed; a steady tick reports nothing. */
+    #[test]
+    fn bases_watcher_reports_base_and_non_md_files() {
+        let a = mk("basesw", &[("A", "a\n")]);
+        fs::write(a.join("live.base"), "views:\n  - type: table\n    name: T\n").unwrap();
+        let v = vault_at(&a);
+        let mut prev = None;
+        watch_tick(&v, &mut prev); // baseline (notes from bind, others seeded)
+        let tick = |prev: &mut Option<(PathBuf, watcher::Snapshot)>| {
+            // the walk gate needs its inotify event drained; retry a few ticks
+            for _ in 0..20 {
+                let c = watch_tick(&v, prev);
+                if !c.is_empty() {
+                    return c;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            watcher::Change::default()
+        };
+        fs::write(a.join("live.base"), "filters: 'file.ext == \"md\"'\nviews:\n  - type: table\n    name: T\n").unwrap();
+        fs::write(a.join("pic.png"), [0u8; 7]).unwrap();
+        let ch = tick(&mut prev);
+        assert_eq!(ch.files.modified, ["live.base"], "{ch:?}");
+        assert_eq!(ch.files.added, ["pic.png"], "{ch:?}");
+        assert!(ch.added.is_empty() && ch.modified.is_empty() && ch.removed.is_empty(), "non-notes leaked into the note lists: {ch:?}");
+        fs::rename(a.join("live.base"), a.join("sub-live.base")).unwrap();
+        let ch = tick(&mut prev);
+        assert_eq!(ch.files.renamed, [("live.base".to_string(), "sub-live.base".to_string())], "rename is one event: {ch:?}");
+        assert!(ch.files.added.is_empty() && ch.files.removed.is_empty(), "{ch:?}");
+        let out = a.with_extension("outside.base");
+        fs::write(&out, "views: []\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&out, a.join("link.base")).unwrap();
+        fs::remove_file(a.join("pic.png")).unwrap();
+        let ch = tick(&mut prev);
+        assert_eq!(ch.files.removed, ["pic.png"], "{ch:?}");
+        assert!(!ch.files.added.iter().any(|p| p == "link.base"), "a symlink is never a vault file: {ch:?}");
+        let ch2 = watch_tick(&v, &mut prev);
+        assert!(ch2.is_empty(), "a steady tick reports nothing: {ch2:?}");
+        let _ = (fs::remove_dir_all(&a), fs::remove_file(&out));
+    }
+
+    /* Bases P2 baseslive folder-move (g1-r3f: L2 -> L back produced no vault-changed, [vc:5] frozen):
+       a folder renamed away and back reports BOTH halves, every round, and once more when the
+       move-back lands in the same tick window as the move (both renames before one tick). */
+    #[test]
+    fn bases_watcher_folder_move_and_back() {
+        let a = mk("dirmvw", &[("top", "t\n")]);
+        fs::create_dir_all(a.join("L")).unwrap();
+        for (n, s) in [("b", "todo"), ("e", "todo"), ("z", "done")] {
+            fs::write(a.join(format!("L/{n}.md")), format!("---\nstatus: {s}\n---\n# {n}\n")).unwrap();
+        }
+        fs::write(a.join("L/g.txt"), "plain\n").unwrap();
+        fs::write(a.join("live.base"), "views:\n  - type: table\n    name: All\n").unwrap();
+        let v = vault_at(&a);
+        let mut prev = None;
+        watch_tick(&v, &mut prev); // baseline
+        let tick = |prev: &mut Option<(PathBuf, watcher::Snapshot)>| {
+            for _ in 0..40 {
+                let c = watch_tick(&v, prev);
+                if !c.is_empty() {
+                    return c;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            watcher::Change::default()
+        };
+        let notes = |c: &watcher::Change| [c.added.clone(), c.removed.clone(), c.renamed.iter().flat_map(|(x, y)| [x.clone(), y.clone()]).collect()].concat();
+        for round in 0..3 {
+            fs::rename(a.join("L"), a.join("L2")).unwrap();
+            let c = tick(&mut prev);
+            assert!(notes(&c).iter().any(|n| n.starts_with("L2/")), "round {round} L -> L2 not reported: {c:?}");
+            assert!(c.files.added.iter().chain(c.files.renamed.iter().map(|r| &r.1)).any(|p| p == "L2/g.txt"), "round {round} L -> L2 g.txt: {c:?}");
+            fs::rename(a.join("L2"), a.join("L")).unwrap();
+            let c = tick(&mut prev);
+            assert!(notes(&c).iter().any(|n| n.starts_with("L/")), "round {round} L2 -> L (back) not reported: {c:?}");
+            assert!(c.files.added.iter().chain(c.files.renamed.iter().map(|r| &r.1)).any(|p| p == "L/g.txt"), "round {round} L2 -> L g.txt: {c:?}");
+            let steady = watch_tick(&v, &mut prev);
+            assert!(steady.is_empty(), "round {round}: a steady tick reports nothing: {steady:?}");
+        }
+        let _ = fs::remove_dir_all(&a);
+    }
+
     /* media CVR-B-063 flake: the canvas "Create new note" button makes
        Nope/missing.md (create_note: disk + index), then the phase's
        `rm -rf Nope` runs before the next tick walked it. Both walks lack the
@@ -11426,7 +20729,7 @@ mod vaultbleed_tests {
         let v = vault_at(&a);
         let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         try_switch_once_at(&v, "write_note:pre_lock", &b, &log);
-        write_note_inner(&v, "onlyA-note", "typed in A #onlyA\n").unwrap();
+        write_note_inner(&v, "onlyA-note", "typed in A #onlyA\n", None).unwrap();
         clear_hook();
         assert_eq!(log.borrow().len(), 1, "hook fired");
         assert!(log.borrow()[0].is_err(), "write_note's switch window re-rooted the process");
@@ -11434,6 +20737,156 @@ mod vaultbleed_tests {
         assert_eq!(fs::read_to_string(a.join("onlyA-note.md")).unwrap(), "typed in A #onlyA\n");
         assert!(!b.join("onlyA-note.md").exists(), "write_note wrote A's note into B on disk");
         let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&b));
+    }
+}
+
+/// as-unlinked (#474): the autosave (write_note) must never wait for the Backlinks
+/// pane's unlinked-mentions scan. Deterministic, no timing: the scan is HELD at its
+/// start (vault_hook "unlinked_mentions:scan") while another thread saves a note.
+#[cfg(test)]
+mod as_unlinked_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::{mpsc, Arc};
+
+    fn vault(tag: &str, files: &[(&str, &str)]) -> (PathBuf, Arc<Vault>) {
+        let root = std::env::temp_dir().join(format!("opensidian-asu-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for (n, c) in files {
+            fs::write(root.join(format!("{n}.md")), c).unwrap();
+        }
+        let v = Arc::new(Vault { root: OnceLock::new(), index: Arc::new(Mutex::new(Index::default())), lock: OnceLock::new(), seed: Arc::new(Mutex::new(None)) });
+        bind_vault(&v, &root).unwrap();
+        (root, v)
+    }
+
+    type Seen = Rc<RefCell<Option<(bool, Result<bool, mpsc::RecvTimeoutError>, std::thread::JoinHandle<()>)>>>;
+
+    #[test]
+    fn as_unlinked_write_note_does_not_wait_for_unlinked_scan() {
+        let (root, v) = vault("wn", &[("Target", "# Target\n"), ("A", "mentions Target here\n"), ("W", "old\n")]);
+        let w0 = UNLINKED_WAITS.load(SeqCst);
+        let seen: Seen = Rc::new(RefCell::new(None));
+        let (v2, seen2, mut fired) = (v.clone(), seen.clone(), false);
+        VAULT_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |p| {
+                if p != "unlinked_mentions:scan" || fired {
+                    return;
+                }
+                fired = true;
+                // the scan is in flight (held right here): does it hold the index lock?
+                let holds = UNLINKED_HOLD.load(SeqCst);
+                let (tx, rx) = mpsc::channel();
+                let v3 = v2.clone();
+                let h = std::thread::spawn(move || {
+                    let r = write_note_inner(&v3, "W", "saved during the scan\n", None);
+                    let _ = tx.send(r.is_ok());
+                });
+                // a save that needs the lock the scan holds can never finish while the
+                // scan is held, however long we wait; a lock-free scan lets it through
+                let done = rx.recv_timeout(std::time::Duration::from_secs(20));
+                *seen2.borrow_mut() = Some((holds, done, h));
+            }));
+        });
+        let out = unlinked_mentions_inner(&v, "Target");
+        VAULT_HOOK.with(|h| *h.borrow_mut() = None);
+        let (holds, done, h) = seen.borrow_mut().take().expect("the scan reached its hook");
+        h.join().unwrap(); // the scan is over: a blocked save finishes now, nothing leaks
+        let waits = UNLINKED_WAITS.load(SeqCst) - w0;
+        eprintln!("[as-unlinked] scan held the index lock: {holds}; write_note during the scan: {done:?}; write_note lock waits behind the scan: {waits}");
+        assert_eq!(out.len(), 1, "the held scan still answers");
+        assert_eq!((out[0].note.as_str(), out[0].line, out[0].col, out[0].len), ("A", 0, 9, 6));
+        assert_eq!(fs::read_to_string(root.join("W.md")).unwrap(), "saved during the scan\n");
+        assert!(!holds, "the unlinked-mentions scan holds the index lock");
+        assert_eq!(done, Ok(true), "write_note did not complete while an unlinked-mentions scan was in flight");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /* the answer must not change: a matrix of vaults (case, aliases, already-linked,
+       code blocks, word edges, nested/unicode/punctuated names, leading space, long
+       lines, CRLF, three vault sizes) through the command path. ASU_DUMP=<file>
+       writes every answer as JSON lines, so the dump of the develop shape and the
+       dump of the fix can be diffed byte for byte; the FNV digest is printed. */
+    const ASU_NAMES: &[&str] = &["Target", "sub/Deep Note", "Ünïcode Straße", "C++", "a", "Aliased"];
+    const ASU_FRAGS: &[&str] = &[
+        "Target at the start",
+        "lower target, UPPER TARGET, mixed tArGeT",
+        "already [[Target]] linked, then Target plain",
+        "[[Target|shown]] alias link and [[Target#H]] heading link",
+        "```\nTarget inside a fence\n```",
+        "inline `Target` code span and Target after",
+        "Targets preTarget Target_x target.",
+        "    indented Target line",
+        "see deep note and [[Deep Note]] and [[sub/Deep Note]] and DEEP NOTE",
+        "Ünïcode Straße once, ünïcode strasse never, ÜNÏCODE STRASSE?",
+        "émoji 🦀 before Target and Ünïcode Straße",
+        "C++ and c++ and [[C++]] and C+++",
+        "a b a. (a) [[a]] aa",
+        "TG is the alias of Aliased, aliased and [[TG]]",
+        "---\naliases: [TG]\ntags: [x]\n---\nfront Aliased",
+        "# Target heading\n## sub/Deep Note",
+        "",
+    ];
+
+    fn asu_long() -> String {
+        format!("{} Target {} target", "x".repeat(230), "é".repeat(40))
+    }
+
+    /// deterministic vault of n notes: each note = 1..6 fragments picked by an LCG
+    fn asu_files(n: usize) -> Vec<(String, String)> {
+        let mut s: u64 = 0x9e37_79b9_7f4a_7c15 ^ n as u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as usize
+        };
+        let mut files: Vec<(String, String)> = ASU_NAMES.iter().filter(|t| **t != "Aliased").map(|t| (t.to_string(), format!("# {t}\n"))).collect();
+        files.push(("Aliased".into(), "---\naliases: [TG]\n---\nbody\n".into()));
+        for i in 0..n {
+            let k = 1 + next() % 6;
+            let mut c = String::new();
+            for _ in 0..k {
+                let f = next() % (ASU_FRAGS.len() + 1);
+                c.push_str(if f == ASU_FRAGS.len() { asu_long() } else { ASU_FRAGS[f].to_string() }.as_str());
+                c.push_str(if next() % 5 == 0 { "\r\n" } else { "\n" });
+            }
+            files.push((format!("n/{i:05}"), c));
+        }
+        files
+    }
+
+    #[test]
+    fn as_unlinked_matrix_answer_unchanged() {
+        let mut dump = String::new();
+        for n in [1usize, 60, 1500] {
+            let files = asu_files(n);
+            let root = std::env::temp_dir().join(format!("opensidian-asu-mx{n}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            for (name, c) in &files {
+                let p = root.join(format!("{name}.md"));
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, c).unwrap();
+            }
+            let v = Vault { root: OnceLock::new(), index: Arc::new(Mutex::new(Index::default())), lock: OnceLock::new(), seed: Arc::new(Mutex::new(None)) };
+            bind_vault(&v, &root).unwrap();
+            let mut total = 0;
+            for name in ASU_NAMES.iter().chain(["n/00000", "TG", "nope"].iter()) {
+                let got = unlinked_mentions_inner(&v, name);
+                let want = unlinked_in(&v.index.lock().unwrap(), name);
+                assert_eq!(serde_json::to_string(&got).unwrap(), serde_json::to_string(&want).unwrap(), "n={n} name={name}");
+                total += got.len();
+                dump.push_str(&format!("{n}\t{name}\t{}\n", serde_json::to_string(&got).unwrap()));
+            }
+            assert!(total > 0, "n={n}: the matrix finds mentions");
+            let _ = fs::remove_dir_all(&root);
+        }
+        let fnv = dump.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        eprintln!("[as-unlinked] matrix dump {} bytes, {} lines, fnv64 {fnv:016x}", dump.len(), dump.lines().count());
+        if let Ok(p) = std::env::var("ASU_DUMP") {
+            fs::write(p, &dump).unwrap();
+        }
     }
 }
 
@@ -11475,5 +20928,804 @@ mod devui_guard {
     #[test]
     fn devui_guard_default_build_has_no_devui() {
         assert!(!cfg!(feature = "devui"));
+    }
+}
+
+/// #59 slice 1: Obsidian callouts in the reading render. Only `render_md` /
+/// `render_with` / `block_lines_of` are used, so this module compiles on a tree
+/// WITHOUT callouts too and fails there by assertion (RESULT.md: red on develop,
+/// green on feat/59-callouts).
+#[cfg(test)]
+mod callout_render_tests {
+    use super::*;
+
+    fn has(h: &str, s: &str) {
+        assert!(h.contains(s), "missing {s:?} in: {h}");
+    }
+    fn hasnt(h: &str, s: &str) {
+        assert!(!h.contains(s), "unexpected {s:?} in: {h}");
+    }
+
+    #[test]
+    fn callout_basic_dom_matches_obsidian() {
+        let h = render_md("> [!note] A note callout\n> Callouts render as styled boxes.\n", &[]);
+        has(&h, "data-callout=\"note\"");
+        has(&h, "data-callout-fold=\"\"");
+        has(&h, "class=\"callout\"");
+        has(&h, "<div class=\"callout-title\" dir=\"auto\"><div class=\"callout-icon\"><svg");
+        has(&h, "lucide-pencil");
+        has(&h, "<div class=\"callout-title-inner\">A note callout</div></div>");
+        has(&h, "<div class=\"callout-content\"><p>Callouts render as styled boxes.</p>");
+        hasnt(&h, "<blockquote");
+        hasnt(&h, "[!note]");
+    }
+
+    #[test]
+    fn callout_types_aliases_and_case() {
+        // (written type, data-callout, default title, icon) — Obsidian's built-in set
+        let cases = [
+            ("note", "note", "Note", "pencil"),
+            ("abstract", "abstract", "Abstract", "clipboard-list"),
+            ("summary", "summary", "Summary", "clipboard-list"),
+            ("TLDR", "tldr", "Tldr", "clipboard-list"),
+            ("info", "info", "Info", "info"),
+            ("todo", "todo", "Todo", "check-circle-2"),
+            ("tip", "tip", "Tip", "flame"),
+            ("hint", "hint", "Hint", "flame"),
+            ("important", "important", "Important", "flame"),
+            ("success", "success", "Success", "check"),
+            ("check", "check", "Check", "check"),
+            ("done", "done", "Done", "check"),
+            ("question", "question", "Question", "help-circle"),
+            ("help", "help", "Help", "help-circle"),
+            ("FAQ", "faq", "Faq", "help-circle"),
+            ("Warning", "warning", "Warning", "alert-triangle"),
+            ("caution", "caution", "Caution", "alert-triangle"),
+            ("attention", "attention", "Attention", "alert-triangle"),
+            ("failure", "failure", "Failure", "x"),
+            ("fail", "fail", "Fail", "x"),
+            ("missing", "missing", "Missing", "x"),
+            ("danger", "danger", "Danger", "zap"),
+            ("ERROR", "error", "Error", "zap"),
+            ("bug", "bug", "Bug", "bug"),
+            ("example", "example", "Example", "list"),
+            ("quote", "quote", "Quote", "quote"),
+            ("cite", "cite", "Cite", "quote"),
+        ];
+        for (w, dc, title, icon) in cases {
+            let h = render_md(&format!("> [!{w}]\n> body\n"), &[]);
+            has(&h, &format!("data-callout=\"{dc}\""));
+            has(&h, &format!("<div class=\"callout-title-inner\">{title}</div>"));
+            has(&h, &format!("lucide-{icon}\""));
+            hasnt(&h, "markdown-alert"); // not pulldown's GFM alert
+        }
+    }
+
+    #[test]
+    fn callout_bare_gfm_types_are_callouts_not_alerts() {
+        // with ENABLE_GFM pulldown ate a bare `> [!NOTE]` into blockquote.markdown-alert-note
+        for t in ["NOTE", "tip", "Important", "warning", "CAUTION"] {
+            let h = render_md(&format!("> [!{t}]\n> text\n"), &[]);
+            has(&h, &format!("data-callout=\"{}\"", t.to_lowercase()));
+            hasnt(&h, "markdown-alert");
+            hasnt(&h, "<blockquote");
+        }
+    }
+
+    #[test]
+    fn callout_fold_markers() {
+        let h = render_md("> [!faq]- Are callouts foldable?\n> Yes.\n", &[]);
+        has(&h, "data-callout-fold=\"-\"");
+        has(&h, "class=\"callout is-collapsible is-collapsed\"");
+        has(&h, "<div class=\"callout-title-inner\">Are callouts foldable?</div><div class=\"callout-fold is-collapsed\"><svg");
+        has(&h, "lucide-chevron-down");
+        let h = render_md("> [!tip]+ Open by default\n> body\n", &[]);
+        has(&h, "data-callout-fold=\"+\"");
+        has(&h, "class=\"callout is-collapsible\"");
+        has(&h, "<div class=\"callout-fold\"><svg");
+        hasnt(&h, "is-collapsed");
+        let h = render_md("> [!tip] plain\n> body\n", &[]);
+        hasnt(&h, "callout-fold\"");
+        hasnt(&h, "is-collapsible");
+    }
+
+    #[test]
+    fn callout_nested() {
+        let h = render_md("> [!note] Outer\n> outer body\n> > [!warning] Inner\n> > inner body\n", &[]);
+        assert_eq!(h.matches("class=\"callout\"").count(), 2, "{h}");
+        let outer = h.find("data-callout=\"note\"").expect("outer");
+        let content = h.find("callout-content").expect("outer content");
+        let inner = h.find("data-callout=\"warning\"").expect("inner");
+        assert!(outer < content && content < inner, "inner callout must sit in the outer's content: {h}");
+        has(&h, "<div class=\"callout-title-inner\">Inner</div>");
+        has(&h, "<p>inner body</p>");
+        hasnt(&h, "<blockquote");
+        // a plain quote inside a callout stays a blockquote
+        let h = render_md("> [!info]\n> > just a quote\n", &[]);
+        has(&h, "data-callout=\"info\"");
+        has(&h, "<blockquote>");
+    }
+
+    #[test]
+    fn callout_custom_type_keeps_its_name() {
+        let h = render_md("> [!my-Custom] Hello\n> x\n", &[]);
+        has(&h, "data-callout=\"my-custom\"");
+        has(&h, "lucide-pencil"); // unknown -> note's icon (and note's colour via CSS)
+        has(&h, "<div class=\"callout-title-inner\">Hello</div>");
+        let h = render_md("> [!kanban|wide] T\n> x\n", &[]);
+        has(&h, "data-callout=\"kanban\"");
+        has(&h, "data-callout-metadata=\"wide\"");
+    }
+
+    #[test]
+    fn callout_title_only_and_inline_markdown() {
+        let h = render_md("> [!info] Only a title\n", &[]);
+        has(&h, "<div class=\"callout-title-inner\">Only a title</div>");
+        hasnt(&h, "callout-content");
+        let h = render_md("> [!tip] **Bold** and [[Plan]]\n> body\n", &["Plan".to_string()]);
+        has(&h, "<strong>Bold</strong>");
+        has(&h, "data-note=\"Plan\"");
+        let title = &h[h.find("callout-title-inner").unwrap()..h.find("callout-content").unwrap()];
+        assert!(title.contains("Bold") && !title.contains("body"), "title is the first line only: {title}");
+    }
+
+    #[test]
+    fn callout_xss_title_body_type_and_meta_stay_inert() {
+        let h = render_md("> [!note] <img src=x onerror=alert(1)>\n> <script>alert(2)</script>\n", &[]);
+        has(&h, "data-callout=\"note\"");
+        hasnt(&h, "<img");
+        hasnt(&h, "<script");
+        has(&h, "&lt;img src=x onerror=alert(1)&gt;");
+        // a hostile type / metadata can only ever land in an escaped attribute value
+        let h = render_md("> [!x\"onmouseover=\"alert(1)|<b>m</b>] t\n> b\n", &[]);
+        hasnt(&h, "\"onmouseover=\"");
+        hasnt(&h, "<b>");
+        has(&h, "data-callout=\"x&quot;onmouseover=&quot;alert(1)\"");
+        // javascript: links in a title stay text (S1 unchanged inside callouts)
+        let h = render_md("> [!note] [x](javascript:alert(1))\n", &[]);
+        hasnt(&h, "href=\"javascript");
+    }
+
+    #[test]
+    fn callout_not_a_callout() {
+        for src in ["> plain quote\n", "> \\[!note] escaped\n", "> [!note]x glued\n", "> [!] empty\n", "> [! note] spaced\n", "[!note] not quoted\n"] {
+            let h = render_md(src, &[]);
+            hasnt(&h, "class=\"callout");
+        }
+        has(&render_md("> plain quote\n", &[]), "<blockquote>");
+    }
+
+    #[test]
+    fn callout_is_one_top_level_block_and_keeps_task_lines() {
+        let md = "> [!todo] Tasks\n> - [ ] one\n> - [x] two\n\npara\n";
+        assert_eq!(block_lines_of(md), vec![1, 5]);
+        let h = render_with(md, &[], &[], true);
+        assert!(h.starts_with("<div data-callout-metadata=\"\" data-callout-fold=\"\" data-callout=\"todo\""), "{h}");
+        // reading-view task boxes inside a callout still carry their FILE line (rvtask)
+        has(&h, "data-line=\"1\"");
+        has(&h, "data-line=\"2\"");
+    }
+
+    /// #348: `==x==` renders as a bare <mark> in the reading view (stock DOM), with the
+    /// live-preview scanner's rules (ui/editor.js): opener before a non-space, closer the
+    /// first later `==` after a non-space, never empty; pairs nest well-formed.
+    #[test]
+    fn i348_reading_highlight_is_mark() {
+        let r = |s: &str| render_with(s, &[], &[], true);
+        assert_eq!(r("==hi=="), "<p><mark>hi</mark></p>\n");
+        assert_eq!(r("a ==b c== d"), "<p>a <mark>b c</mark> d</p>\n");
+        assert_eq!(r("==a== and ==b=="), "<p><mark>a</mark> and <mark>b</mark></p>\n");
+        // inline markup inside the highlight
+        assert_eq!(r("==a **b** c=="), "<p><mark>a <strong>b</strong> c</mark></p>\n");
+        assert_eq!(r("**==b==**"), "<p><strong><mark>b</mark></strong></p>\n");
+        assert!(r("==a `c` d==").contains("<mark>a <code>c</code> d</mark>"));
+        // headings, list items, table cells
+        assert!(r("# ==h==").contains("<mark>h</mark></h1>"));
+        assert!(r("- ==li==").contains("<li><mark>li</mark></li>"));
+        assert!(r("| a |\n|---|\n| ==c== |").contains("<mark>c</mark>"));
+        // a tag / an external link inside the highlight stay whole
+        let t = r("==x #tag==");
+        assert!(t.contains("<mark>x <a href=\"#\" class=\"tag\" data-tag=\"tag\">#tag</a></mark>"), "{t}");
+        let l = r("==[x](https://e.com)==");
+        assert!(l.starts_with("<p><mark><a href=\"https://e.com\"") && l.contains("x</a></mark>"), "{l}");
+        // `===a===`: same as live preview (first `==` opens, content "=a")
+        assert_eq!(r("===a==="), "<p><mark>=a</mark>=</p>\n");
+        // H1 still holds inside a highlight: raw html is escaped text
+        let h = r("==<b>x</b>==");
+        assert!(h.contains("<mark>&lt;b&gt;x&lt;/b&gt;</mark>") && !h.contains("<b>"), "{h}");
+    }
+
+    #[test]
+    fn i348_negative_no_mark_in_code_or_unmatched() {
+        let r = |s: &str| render_with(s, &[], &[], true);
+        for s in [
+            "`==c==`",                // code span
+            "```\n==x==\n```",        // fenced code block
+            "    ==x==",              // indented code block
+            "---\nk: ==v==\n---\nbody", // frontmatter
+            "a == b",                 // lone ==
+            "==a",                    // unclosed
+            "a==",                    // closer only
+            "== a ==",                // space after opener
+            "==a ==",                 // space before closer
+            "====",                   // empty
+            "==a\n\nb==",             // across paragraphs
+            "**==a** b==",            // would cross the strong
+            "[[n==m]]",               // inside a wikilink target/label
+            "> [!note] ==a\n> b==",   // callout title -> body seam
+        ] {
+            let h = r(s);
+            assert!(!h.contains("<mark>"), "`{s}` must not highlight: {h}");
+        }
+        assert!(r("`==c==`").contains("<code>==c==</code>"));
+        assert!(r("```\n==x==\n```").contains("==x=="));
+        assert!(r("a == b").contains("a == b"));
+        assert!(r("====").contains("===="));
+    }
+}
+
+/* #250: every READ of a vault path is fd-based and never follows a symlink
+   (vaultfs::Vault::open_read / read). These tests plant, per call-site class,
+   the hostile leaves the audit names (F-3 F-9 F-10 F-27 F-46 F-47): a symlink
+   to a file outside the temp vault, a symlink to /dev/zero, a FIFO, a regular
+   file one byte over the cap, a symlinked directory component, and a leaf
+   swapped for a symlink between the check and the read (the vaultfs hook
+   seam "open_read:checked"). Each reader must return its default / refuse,
+   within a time bound, and still read a normal file. */
+#[cfg(all(test, unix))] // symlinks to /dev/zero, FIFOs
+mod read250_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    const SECRET: &str = "LEAKED-SECRET-250";
+
+    fn vault(tag: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("opensidian-r250-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (root, out) = (base.join("vault"), base.join("outside"));
+        fs::create_dir_all(root.join(".obsidian/snippets")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        (root, out)
+    }
+
+    fn fifo(p: &Path) {
+        let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo {}", p.display());
+    }
+
+    /// `f` on a worker, Err unless it returns within 5 s (a read that followed
+    /// a FIFO blocks, one that followed /dev/zero runs until OOM)
+    fn bounded<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_else(|_| panic!("{what}: did not return within 5 s"))
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Plant {
+        Outside,
+        DevZero,
+        Fifo,
+        OverCap,
+        DirLink,
+    }
+    const PLANTS: [Plant; 5] = [Plant::Outside, Plant::DevZero, Plant::Fifo, Plant::OverCap, Plant::DirLink];
+
+    /// the .obsidian files the config readers read, each with a body that
+    /// would change the reader's answer (and carries SECRET) if it were read
+    fn cfg_files() -> Vec<(&'static str, String)> {
+        vec![
+            ("app.json", format!(r#"{{"attachmentFolderPath":"{SECRET}","useMarkdownLinks":true,"readableLineLength":false,"strictLineBreaks":true,"propertiesInDocument":"hidden"}}"#)),
+            ("graph.json", format!(r#"{{"search":"{SECRET}","auths":{{"token":"{SECRET}"}}}}"#)),
+            ("templates.json", format!(r#"{{"dateFormat":"{SECRET}"}}"#)),
+            ("bookmarks.json", format!(r#"{{"items":[{{"type":"file","ctime":1,"path":"{SECRET}.md"}}]}}"#)),
+            ("types.json", format!(r#"{{"types":{{"{SECRET}":"text"}}}}"#)),
+            ("appearance.json", format!(r#"{{"cssTheme":"{SECRET}"}}"#)),
+            ("workspace.json", format!(r#"{{"main":{{"id":"{SECRET}"}}}}"#)),
+            ("canvas.json", format!(r#"{{"snapToGrid":false,"x":"{SECRET}"}}"#)),
+            ("community-plugins.json", r#"["leakedplugin"]"#.to_string()),
+        ]
+    }
+
+    /// plant `how` at every cfg file of `root` (the outside copies live in `out`)
+    fn plant_cfg(root: &Path, out: &Path, how: Plant) {
+        let obs = root.join(".obsidian");
+        if let Plant::DirLink = how {
+            fs::remove_dir_all(&obs).unwrap();
+            for (f, body) in cfg_files() {
+                fs::write(out.join(f), body).unwrap();
+            }
+            symlink(out, &obs).unwrap();
+            return;
+        }
+        for (f, body) in cfg_files() {
+            let p = obs.join(f);
+            let o = out.join(f);
+            fs::write(&o, &body).unwrap();
+            match how {
+                Plant::Outside => symlink(&o, &p).unwrap(),
+                Plant::DevZero => symlink("/dev/zero", &p).unwrap(),
+                Plant::Fifo => fifo(&p),
+                // a VALID document one byte over the largest config cap (trailing JSON whitespace)
+                Plant::OverCap => {
+                    let mut b = body.into_bytes();
+                    b.resize(vaultfs::CFG_MAX as usize + 1, b' ');
+                    fs::write(&p, b).unwrap();
+                }
+                Plant::DirLink => unreachable!(),
+            }
+        }
+    }
+
+    /// every config reader's answer, as one string (Debug of each result)
+    fn cfg_answers(root: &Path) -> Vec<(&'static str, String)> {
+        let vc = settings::VaultCfg { file: "canvas".into(), patch: None };
+        vec![
+            ("app_bool_in", format!("{:?}", app_bool_in(root, "strictLineBreaks"))),
+            ("readable_line_length_in", format!("{:?}", readable_line_length_in(root))),
+            ("app_value_in", format!("{:?}", app_value_in(root, "propertiesInDocument"))),
+            ("attach_dir", format!("{:?}", attach_dir(root).ok().map(|d| d.0 == root.canonicalize().unwrap()))),
+            ("graph_settings_in", format!("{:?}", graph_settings_in(root))),
+            ("templates_format", format!("{:?}", templates_format(root, "dateFormat"))),
+            ("read_bm_tree", bm_emit(&read_bm_tree(root), &[])),
+            ("bm_top_extra", format!("{:?}", bm_top_extra(root))),
+            ("read_workspace", format!("{:?}", vcfg_read(root, ".obsidian/workspace.json"))),
+            ("pasteimg::app_cfg", format!("{:?}", pasteimg::app_cfg(root))),
+            ("props::types_in", format!("{:?}", props::types_in(root))),
+            ("themefs::read_appearance", format!("{:?}", themefs::read_appearance(root).ok())),
+            ("settings::vcfg_in", format!("{:?}", settings::vcfg_in(root, &vc).ok())),
+            ("plugins::enabled_ids", format!("{:?}", plugins::enabled_ids(root))),
+        ]
+    }
+
+    /// F-3 / F-27: every .obsidian config reader returns its default for every
+    /// hostile leaf, in bounded time, and nothing of the outside file reaches it
+    #[test]
+    fn read250_config_readers_return_defaults_for_hostile_leaves() {
+        let (clean, _o) = vault("cfg-clean");
+        let want = cfg_answers(&clean);
+        for how in PLANTS {
+            let (root, out) = vault(&format!("cfg-{how:?}"));
+            plant_cfg(&root, &out, how);
+            let r = root.clone();
+            let got = bounded(&format!("{how:?}"), move || cfg_answers(&r));
+            for ((name, g), (_, w)) in got.iter().zip(&want) {
+                assert!(!g.contains(SECRET) && !g.contains("leakedplugin"), "{how:?} {name}: outside content reached the reader: {g}");
+                // the readers whose caller WRITES the file back (appearance, the vcfg
+                // merge) refuse (Err -> None) rather than default: an unreadable file is
+                // never written over. Every other reader returns its default.
+                let refuses = matches!(*name, "themefs::read_appearance" | "settings::vcfg_in") && g == "None";
+                assert!(g == w || refuses, "{how:?} {name}: not the default (nor a refusal): {g} vs {w}");
+            }
+            // a read-MODIFY-write refuses rather than overwrite what it could not read
+            assert!(set_app_bool_in(&root, "alwaysUpdateLinks", true).is_err(), "{how:?}: app.json merge");
+            assert!(set_graph_settings_in(&root, &serde_json::json!({"scale": 2})).is_err(), "{how:?}: graph.json merge");
+            if !matches!(how, Plant::DirLink) {
+                assert_eq!(fs::read_to_string(out.join("graph.json")).unwrap(), cfg_files()[1].1, "{how:?}: outside file untouched");
+            }
+        }
+        // POSITIVE control: the same bodies as regular files are read
+        let (root, out) = vault("cfg-regular");
+        for (f, body) in cfg_files() {
+            fs::write(root.join(".obsidian").join(f), body).unwrap();
+        }
+        let _ = out;
+        assert!(app_bool_in(&root, "strictLineBreaks"));
+        assert!(!readable_line_length_in(&root));
+        assert_eq!(templates_format(&root, "dateFormat").as_deref(), Some(SECRET));
+        assert_eq!(graph_settings_in(&root)["search"], SECRET);
+        assert_eq!(pasteimg::app_cfg(&root), (SECRET.to_string(), true));
+        assert_eq!(plugins::enabled_ids(&root), vec!["leakedplugin".to_string()]);
+        assert!(set_app_bool_in(&root, "alwaysUpdateLinks", true).is_ok());
+    }
+
+    /// F-3 B: a graph bookmark keeps only graph option keys
+    #[test]
+    fn read250_bm_view_node_keeps_only_graph_option_keys() {
+        let item = serde_json::json!({"type": "graph",
+            "options": {"auths": {"token": SECRET}, "scale": 2, "search": "q", "repelStrength": 3, "showTags": true, "colorGroups": []},
+            "local": {"file": "B.md", "localJumps": 2, "secret": SECRET}});
+        let n = bm_view_node(&item, None).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&bm_emit(&[n], &[])).unwrap();
+        let g = &v["items"][0];
+        assert_eq!(g["options"], serde_json::json!({"scale": 2, "search": "q", "repelStrength": 3, "showTags": true, "colorGroups": []}));
+        assert_eq!(g["local"], serde_json::json!({"file": "B.md", "localJumps": 2}));
+        assert!(!v.to_string().contains(SECRET), "{v}");
+    }
+
+    /// arm the vaultfs seam: when `leaf` (an absolute path) has just passed the
+    /// leaf check, replace it with a symlink to `target` (once)
+    fn swap_at_check(leaf: PathBuf, target: PathBuf) {
+        let mut done = false;
+        vaultfs::set_hook(Some(Box::new(move |at| {
+            if at == "open_read:checked" && !done && fs::symlink_metadata(&leaf).is_ok_and(|m| m.is_file()) {
+                done = true;
+                fs::remove_file(&leaf).unwrap();
+                symlink(&target, &leaf).unwrap();
+            }
+        })));
+    }
+
+    /// F-46: read_note's core (read_capped_in) for every hostile leaf + the swap
+    #[test]
+    fn read250_read_note_refuses_hostile_leaves_and_the_swap() {
+        let (root, out) = vault("note");
+        fs::write(out.join("id_ed25519"), SECRET).unwrap();
+        fs::write(root.join("A.md"), "mine").unwrap();
+        assert_eq!(read_capped_in(&root, Path::new("A.md")).as_deref(), Some("mine"));
+        symlink(out.join("id_ed25519"), root.join("L.md")).unwrap();
+        symlink("/dev/zero", root.join("Z.md")).unwrap();
+        fifo(&root.join("F.md"));
+        fs::File::create(root.join("Big.md")).unwrap().set_len(index::MAX_NOTE_BYTES + 1).unwrap();
+        fs::write(out.join("n.md"), SECRET).unwrap();
+        symlink(&out, root.join("dirlink")).unwrap();
+        let r = root.clone();
+        let got = bounded("read_note", move || {
+            ["L.md", "Z.md", "F.md", "Big.md", "dirlink/n.md"].map(|n| read_capped_in(&r, Path::new(n)))
+        });
+        assert_eq!(got, [None, None, None, None, None]);
+        // swapped for a symlink between the check and the open
+        swap_at_check(root.join("A.md"), out.join("id_ed25519"));
+        let r = read_capped_in(&root, Path::new("A.md"));
+        vaultfs::set_hook(None);
+        assert_eq!(r, None, "the swapped note must not be read");
+    }
+
+    /// F-9: the image server, for every hostile leaf + the swap; the PDF worker
+    /// reads the inode that was checked, however the path changes while queued
+    #[test]
+    fn read250_image_server_and_pdf_worker_read_the_checked_fd() {
+        let (root, out) = vault("img");
+        let png = b"\x89PNG\r\n\x1a\nmine".to_vec();
+        fs::write(out.join("secret.png"), SECRET).unwrap();
+        fs::write(root.join("pic.png"), &png).unwrap();
+        symlink(out.join("secret.png"), root.join("l.png")).unwrap();
+        symlink("/dev/zero", root.join("z.png")).unwrap();
+        fifo(&root.join("f.png"));
+        fs::File::create(root.join("big.png")).unwrap().set_len(MAX_IMG_BYTES + 1).unwrap();
+        fs::write(out.join("n.png"), SECRET).unwrap();
+        symlink(&out, root.join("dl")).unwrap();
+        let r = root.clone();
+        let got = bounded("serve_image", move || ["l.png", "z.png", "f.png", "big.png", "dl/n.png"].map(|t| serve_image(&r, t).is_none()));
+        assert_eq!(got, [true; 5]);
+        assert_eq!(serve_image(&root, "pic.png").unwrap().1, png);
+        swap_at_check(root.join("pic.png"), out.join("secret.png"));
+        let s = serve_image(&root, "pic.png");
+        vaultfs::set_hook(None);
+        assert!(s.is_none(), "served the swapped leaf");
+        // PDF: open (= check) now, swap the path for a link to another PDF, then queue
+        fs::write(root.join("d.pdf"), pdf::tests::mini_pdf(2)).unwrap();
+        fs::write(out.join("other.pdf"), pdf::tests::mini_pdf(3)).unwrap();
+        let f = pdf_open_in(&root, "d.pdf").expect("a regular PDF opens");
+        fs::remove_file(root.join("d.pdf")).unwrap();
+        symlink(out.join("other.pdf"), root.join("d.pdf")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pdf::queue_info_file(f, Box::new(move |i| tx.send(i.map(|i| i.pages)).unwrap()));
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap(), Some(2), "the queued job read the checked inode");
+        assert!(pdf_open_in(&root, "d.pdf").is_none(), "the symlinked PDF itself is refused");
+    }
+
+    /// F-10: the index build and the watcher read through the fd primitive
+    #[test]
+    fn read250_index_build_and_watcher_never_read_a_swapped_note() {
+        let (root, out) = vault("ix");
+        fs::write(out.join("key"), SECRET).unwrap();
+        fs::write(root.join("n.md"), "old").unwrap();
+        fs::write(root.join("sub/m.md"), "m").unwrap();
+        swap_at_check(root.join("n.md"), out.join("key"));
+        let ix = Index::build(&root);
+        vaultfs::set_hook(None);
+        assert!(!ix.content("n").unwrap_or("").contains(SECRET), "the index read the swapped note");
+        assert_eq!(ix.content("sub/m"), Some("m"));
+        // the watcher: n.md changes on disk, then is swapped right at the read
+        fs::remove_file(root.join("n.md")).unwrap();
+        fs::write(root.join("n.md"), "old").unwrap();
+        let mut ix = Index::build(&root);
+        let before = watcher::snapshot(&root);
+        fs::write(root.join("n.md"), "changed, longer").unwrap();
+        let d = watcher::diff(&before, &watcher::snapshot(&root));
+        assert_eq!(d.modified, vec!["n".to_string()]);
+        swap_at_check(root.join("n.md"), out.join("key"));
+        watcher::reconcile(&root, &d, &mut ix);
+        vaultfs::set_hook(None);
+        assert_eq!(ix.content("n"), Some("old"), "the watcher read the swapped note");
+        // a FIFO note never hangs the build
+        fifo(&root.join("p.md"));
+        let r = root.clone();
+        let names = bounded("Index::build with a FIFO", move || Index::build(&r).names().to_vec());
+        assert!(!names.contains(&"p".to_string()));
+    }
+
+    /// F-47: plugin files are read from the checked fd (main.js / data.json /
+    /// styles.css swapped between plugin_file_in and the read is refused)
+    #[test]
+    fn read250_plugin_files_refuse_the_swap() {
+        let (root, out) = vault("plug");
+        let pd = root.join(".obsidian/plugins/p");
+        fs::create_dir_all(&pd).unwrap();
+        fs::write(out.join("evil.js"), SECRET).unwrap();
+        for f in ["main.js", "data.json", "styles.css", "manifest.json"] {
+            fs::write(pd.join(f), if f.ends_with("json") { "{\"id\":\"p\",\"name\":\"p\"}" } else { "x" }).unwrap();
+        }
+        for f in ["main.js", "data.json", "styles.css", "manifest.json"] {
+            assert!(plugins::plugin_read_in(&root, "p", f, 1 << 20).unwrap().is_some(), "{f}");
+            swap_at_check(pd.join(f), out.join("evil.js"));
+            let r = plugins::plugin_read_in(&root, "p", f, 1 << 20);
+            vaultfs::set_hook(None);
+            assert!(r.is_err(), "{f}: read the swapped file: {r:?}");
+            fs::remove_file(pd.join(f)).unwrap();
+            fs::write(pd.join(f), "{}").unwrap();
+        }
+        swap_at_check(pd.join("data.json"), out.join("evil.js"));
+        let r = plugins::read_data(&root, "p");
+        vaultfs::set_hook(None);
+        assert!(r.is_err() || r.as_ref().is_ok_and(|v| !v.to_string().contains(SECRET)), "{r:?}");
+    }
+
+    /// F-27: a symlinked / FIFO / oversized snippet or theme is not listed / not loaded
+    #[test]
+    fn read250_snippets_and_themes_refuse_hostile_leaves() {
+        let (root, out) = vault("css");
+        let sn = root.join(".obsidian/snippets");
+        fs::write(out.join("s.css"), format!("body{{color:red}} /* {SECRET} */")).unwrap();
+        fs::write(sn.join("ok.css"), "body{color:blue}").unwrap();
+        symlink(out.join("s.css"), sn.join("link.css")).unwrap();
+        symlink("/dev/zero", sn.join("zero.css")).unwrap();
+        fifo(&sn.join("fifo.css"));
+        fs::File::create(sn.join("big.css")).unwrap().set_len(vaultfs::CSS_MAX + 1).unwrap();
+        let r = root.clone();
+        let (listed, loads) = bounded("snippets", move || {
+            (themefs::list_snippets(&r), ["link", "zero", "fifo", "big"].map(|l| themefs::load_snippet(&r, l).is_err()))
+        });
+        assert_eq!(listed, vec!["big".to_string(), "ok".to_string()], "only regular files are listed");
+        assert_eq!(loads, [true; 4]);
+        assert!(themefs::load_snippet(&root, "ok").unwrap().0.contains("blue"));
+        // a theme whose theme.css is a symlink out of the vault
+        let td = root.join(".obsidian/themes/T");
+        fs::create_dir_all(&td).unwrap();
+        fs::write(td.join("manifest.json"), "{\"name\":\"T\"}").unwrap();
+        symlink(out.join("s.css"), td.join("theme.css")).unwrap();
+        let e = themefs::load_theme(&root, "T").unwrap_err();
+        assert!(!e.contains(SECRET), "{e}");
+        // a theme DIR that is a symlink is not a candidate
+        fs::create_dir_all(out.join("U")).unwrap();
+        fs::write(out.join("U/manifest.json"), "{\"name\":\"U\"}").unwrap();
+        fs::write(out.join("U/theme.css"), "body{}").unwrap();
+        symlink(out.join("U"), root.join(".obsidian/themes/U")).unwrap();
+        let s = themefs::themes_scan(&root);
+        assert!(!s.listed.contains(&"U".to_string()), "{:?}", s.listed);
+        assert!(themefs::load_theme(&root, "U").is_err());
+    }
+
+    /// THE GUARD (#250), like every_outbound_path_goes_through_the_choke_point:
+    /// outside the vaultfs module (vaultfs.rs or vaultfs/), production code may not
+    /// open, read or list a file by PATH (fs::read / read_to_string / File::open /
+    /// read_dir / OpenOptions .read(true)), because a path re-resolves every symlink
+    /// at the moment of use. Vault reads go through vaultfs (Vault::open_read / read /
+    /// read_fd, walk_tree, p_list). The only exceptions are paths that are NOT in a
+    /// vault (or handles that read no content), each listed by its path RELATIVE TO
+    /// src/ with the exact line snippet and its reason; an entry covers exactly one
+    /// line, and a stale entry fails too.
+    /// The scan is RECURSIVE (read250-rec): every .rs under src/, subdirectories
+    /// included (mcp/, history/, tpl/, bases/expr/, desk_proc/, agentchat/ ...); test
+    /// code is skipped: `#[cfg(test)]` mod / fn items and the files that are
+    /// `#[cfg(test)] mod x;` modules (mcp/denied_tests.rs, history/tests.rs, ...).
+    #[test]
+    fn vault_reads_go_through_vaultfs() {
+        use std::collections::BTreeSet;
+        // an attribute that gates the next item on test builds only
+        fn test_attr(t: &str) -> bool {
+            t == "#[cfg(test)]" || t.starts_with("#[cfg(all(test,")
+        }
+        // `mod x` / `fn x` (any visibility): the items a test attribute gates
+        fn gated_item(bare: &str) -> Option<&str> {
+            let t = bare.trim_start();
+            let t = ["pub(crate) ", "pub(super) ", "pub "].iter().find_map(|p| t.strip_prefix(p)).unwrap_or(t);
+            (t.starts_with("mod ") || t.starts_with("fn ")).then_some(t)
+        }
+        // production code only: drop every `#[cfg(test)]` mod / fn (an inline block ends
+        // at the `}` with the item's own indent, so nested ones are dropped too)
+        fn code(s: &str) -> Vec<(usize, String)> {
+            let (mut out, mut end, mut prev_test) = (Vec::new(), None::<String>, false);
+            for (i, l) in s.lines().enumerate() {
+                let bare = l.split("//").next().unwrap_or("").trim_end();
+                let t = l.trim();
+                if let Some(e) = &end {
+                    if l == e {
+                        end = None;
+                    }
+                } else if prev_test && gated_item(bare).is_some() {
+                    if !bare.ends_with(';') && !bare.ends_with('}') {
+                        end = Some(format!("{}}}", &l[..l.len() - l.trim_start().len()]));
+                    }
+                } else {
+                    out.push((i + 1, l.to_string()));
+                }
+                // a platform-gated test module (#[cfg(all(test, unix))], ...) is test code
+                // too; more attributes (#[path], #[allow]) before the item keep it gated
+                prev_test = test_attr(t) || (prev_test && t.starts_with("#["));
+            }
+            out
+        }
+        // every .rs file under `root`/`rel`, RECURSIVELY, as its /-separated path relative
+        // to src/ (so mcp/bridge.rs can never be mistaken for a top-level bridge.rs)
+        fn walk(root: &Path, rel: &str, out: &mut Vec<String>) {
+            let mut ents: Vec<_> = fs::read_dir(root.join(rel)).unwrap().flatten().collect();
+            ents.sort_by_key(|e| e.file_name());
+            for e in ents {
+                let name = e.file_name().to_string_lossy().to_string();
+                let r = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+                let ft = e.file_type().unwrap();
+                if ft.is_dir() {
+                    walk(root, &r, out);
+                } else if ft.is_file() && name.ends_with(".rs") {
+                    out.push(r);
+                }
+            }
+        }
+        // the out-of-line modules `rel` declares (`mod x;`, after an optional #[path]):
+        // (the file it names, gated on test builds?)
+        fn decls(rel: &str, src: &str, exists: &BTreeSet<String>) -> Vec<(String, bool)> {
+            let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+            let join = |d: &str, f: &str| if d.is_empty() { f.to_string() } else { format!("{d}/{f}") };
+            let file = rel.rsplit('/').next().unwrap();
+            let base = if matches!(file, "main.rs" | "lib.rs" | "mod.rs") { dir.to_string() } else { join(dir, file.trim_end_matches(".rs")) };
+            let (mut out, mut test, mut path) = (Vec::new(), false, None::<String>);
+            for l in src.lines() {
+                let t = l.trim();
+                let bare = l.split("//").next().unwrap_or("").trim_end();
+                if t.starts_with("#[") {
+                    test |= test_attr(t);
+                    if let Some(p) = t.strip_prefix("#[path = \"").and_then(|p| p.split('"').next()) {
+                        path = Some(p.to_string());
+                    }
+                    continue;
+                }
+                if let Some(m) = gated_item(bare).and_then(|m| m.strip_prefix("mod ")).and_then(|m| m.strip_suffix(';')) {
+                    let child = match path.take() {
+                        Some(p) => Some(join(dir, &p)),
+                        None => [join(&base, &format!("{m}.rs")), join(&base, &format!("{m}/mod.rs"))].into_iter().find(|c| exists.contains(c)),
+                    };
+                    if let Some(c) = child {
+                        out.push((c, test));
+                    }
+                }
+                (test, path) = (false, None);
+            }
+            out
+        }
+        let reads = ["fs::read(", "read_to_string(", "File::open(", "read_dir("];
+        // (the kernel CSPRNG reads of audiorec.rs, main.rs and dropticket.rs go through
+        // vaultfs::os_random on this branch: /dev/urandom on unix, the system RNG on Windows)
+        let allowed: &[(&str, &str, &str)] = &[
+            ("cfgstore.rs", ".open(lock_file(lock_dir, cfg))", "~/.opensidian.json lock file (user config dir)"),
+            ("cfgstore.rs", "fs::read_to_string(cfg)", "~/.opensidian.json (user config)"),
+            ("cfgstore.rs", "File::open(dir).and_then(|d| d.sync_all())", "fsync of the user config dir"),
+            ("cfgstore.rs", "fs::read_to_string(&t)", "~/.opensidian.json (user config)"),
+            ("vaultlock.rs", "fs::read_to_string(lock_file(dir, canon))", "vault lock files in the user config dir"),
+            ("desk_proc.rs", "File::open(format!(\"/proc/self/fd/", "own process fd via /proc"),
+            ("spawn.rs", "read_to_string(format!(\"/proc/{pid}/stat\"))", "/proc process status"),
+            ("devui.rs", "std::fs::read(&f)", "DEV-ONLY UI hot reload from the source tree, never in a release build"),
+            ("devui.rs", "std::fs::read_dir(&d)", "DEV-ONLY UI hot reload from the source tree"),
+            ("i18n.rs", "std::fs::read_to_string(&p)", "UI translation override dir, not a vault"),
+            ("main.rs", "std::fs::read_to_string(&path).ok()", "smoke_css: an operator-chosen absolute path from an env var (test rig)"),
+            ("main.rs", "fs::read_dir(path)", "the vault picker lists folders BEFORE a vault exists (S4 picker_allows)"),
+            ("main.rs", "std::fs::read_dir(&dir)", "vb_probe: test-rig probe of an env-named dir"),
+            ("pdfexport.rs", "std::fs::read(tmp.pdf())", "PDF export (F4): reads the temp PDF the print backend wrote into our private 0700 temp dir (not a vault)"),
+            ("pdfsave.rs", "if let Ok(d) = std::fs::File::open(dir)", "PDF export (F7): fsync of the out-of-vault directory the save dialog chose, no content read (never a vault)"),
+            ("main.rs", "fs::read_to_string(\"/proc/self/uid_map\")", "#504 userns_overflow_uid: own user-namespace map via /proc"),
+            ("main.rs", "fs::read_to_string(\"/proc/sys/kernel/overflowuid\")", "#504 userns_overflow_uid: kernel overflow uid via /proc"),
+            ("migrate.rs", "fs::read_dir(from)", "per-user config/data dir migration (home), not a vault"),
+            ("migrate.rs", "match fs::read_dir(d)", "#509 only_artefacts: lists the per-user NEW data dir's locks/ + provenance/spool before migration, not a vault"),
+            ("migrate.rs", "let Ok(it) = fs::read_dir(d)", "#509 only_artefacts: walks the per-user NEW data dir (home), not a vault"),
+            ("migrate.rs", "fs::read_dir(src)?", "#509 overlay_files: per-user OLD data dir artefacts (locks/, spool) being carried over, not a vault"),
+            ("migrate.rs", "let mut r = fs::File::open(e.path())?", "#585 overlay_files: reads one carried-over artefact file of the per-user OLD data dir (read_dir said regular file), not a vault"),
+            ("plugin_store.rs", "s.read_to_string(&mut e)", "a child process's stderr pipe"),
+            ("plugins.rs", ".custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(canon)", "Windows: a DIRECTORY handle for its file id (identity check), no content read"),
+            // read250-rec: the subdirectories (each triaged in coord/night/read250-rec.md)
+            ("desk_proc/windows.rs", ".share_mode(share).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).open(p)", "Windows exec pin (open_nofollow): the program / cwd opened AS ITSELF (reparse point not followed) to hold it and read its identity; no content read (the unix side pins by fd)"),
+            ("history/cas.rs", "matches!(fs::read(&dst), Ok(old) if sha_hex(&old) == sha)", "File recovery blob store objects/<aa>/<sha> under <app data>/history/<vault id>/ (outside the vault): dedup verify"),
+            ("history/cas.rs", "let data = match fs::read(&p) {", "File recovery blob store (app data, outside the vault): get() reads + verifies a blob"),
+            ("history/cas.rs", "for d in fs::read_dir(&self.dir)? {", "File recovery blob store (app data): GC lists the shard dirs"),
+            ("history/cas.rs", "for f in fs::read_dir(d.path())? {", "File recovery blob store (app data): GC lists one shard"),
+            ("history/fsx.rs", "File::open(p)?.sync_all()", "fsync of a File recovery store dir (app data, every caller is history/); no content read"),
+            ("history/mod.rs", "let meta_b = match fs::read(src.join(\"store.json\")) {", "copy_store: the SOURCE store's store.json (app data, outside the vault)"),
+            ("history/mod.rs", "for ent in fs::read_dir(from)? {", "copy_store: walks the source store tree (app data)"),
+            ("history/mod.rs", "let mut i = File::open(&s)?;", "copy_store: copies one store file (app data; read_dir said regular file)"),
+            ("history/mod.rs", "let n = match fs::read(dst.join(\"index.log\")) {", "copy_store: counts the copied journal lines (app data)"),
+            ("history/mod.rs", "match fs::read(dir.join(\"store.json\")) {", "read_meta: the store's store.json (app data)"),
+            ("history/mod.rs", ".custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(vault_root).ok()?", "Windows vault_fingerprint: a DIRECTORY handle of the vault root for its file id, no content read (as plugins.rs)"),
+            ("history/mod.rs", "let rd = match fs::read_dir(&parent) {", "lists <app data>/history/ (store dirs of every vault id), not a vault"),
+            ("history/mod.rs", "match File::open(&log_p) {", "the store's index.log journal (app data)"),
+            ("history/origins.rs", "let raw = match fs::read(&p) {", "the store's origin.log (app data)"),
+            ("history/vfs.rs", "let Ok(rd) = fs::read_dir(dir) else { return name.to_string() };", "spelled(): entry NAMES only (no content) of a vault dir anchored() just checked is a real dir, for the stored Unicode spelling; vaultfs::Vault::entry_names is unix-only (no Windows twin yet)"),
+            ("history/vfs.rs", "if let Ok(d) = File::open(&dir) {", "write_atomic: fsync of the anchored vault dir after the rename; no content read"),
+            ("mcp/bridge.rs", "std::fs::read_dir(spool_dir)", "claim spool <app data>/provenance/spool (0700, ours), not a vault; each file is then read via vaultfs::read_fd"),
+            ("mcp/pipe_win.rs", "std::fs::read_dir(PIPE_DIR)", "Windows: lists the \\\\.\\pipe\\ namespace (no pipe opened), not a file"),
+            ("mcp/server.rs", "let text = match std::fs::read_to_string(&f) {", "agent state.json in <app data>/provenance/<vault id>/ (outside the vault)"),
+            ("mcp/sock.rs", "let mut v: Vec<PathBuf> = fs::read_dir(parent)", "random_dirs: lists the shared tmp dir for our 0700 socket dirs, not a vault"),
+            ("mcp/sock.rs", "fs::read_dir(&old).map(|rd| rd.flatten().map(|e| e.path()).collect())", "serve_dir: lists one of our own 0700 socket dirs (tmp), not a vault"),
+            ("mcp/sock.rs", "fs::read_to_string(format!(\"/proc/{pid}/stat\"))", "parent_hint: /proc process status (Linux)"),
+            ("mcp/sock.rs", "fs::read_to_string(format!(\"/proc/{ppid}/comm\"))", "parent_hint: /proc process name (Linux)"),
+            ("mcp/sock.rs", "std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect()", "list(): the sockets in a runtime socket dir, not a vault"),
+        ];
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+        let mut all = Vec::new();
+        walk(root, "", &mut all);
+        let text: HashMap<&str, String> = all.iter().map(|r| (r.as_str(), fs::read_to_string(root.join(r)).unwrap())).collect();
+        let exists: BTreeSet<String> = all.iter().cloned().collect();
+        // the test-only files: declared under a test attribute, or by a test-only file
+        let mut test_only = BTreeSet::new();
+        loop {
+            let n = test_only.len();
+            for r in &all {
+                for (c, t) in decls(r, &text[r.as_str()], &exists) {
+                    if t || test_only.contains(r) {
+                        test_only.insert(c);
+                    }
+                }
+            }
+            if test_only.len() == n {
+                break;
+            }
+        }
+        let in_vaultfs = |r: &str| r == "vaultfs.rs" || r.starts_with("vaultfs/");
+        let scanned: Vec<&String> = all.iter().filter(|r| !in_vaultfs(r.as_str()) && !test_only.contains(*r)).collect();
+        // pin the walk: it reaches subdirectories (2 levels deep too) and tells test files
+        // from production ones; a regression to a top-level read_dir fails HERE
+        for sub in ["mcp/bridge.rs", "history/cas.rs", "tpl/eval.rs", "bases/expr/eval.rs", "desk_proc/windows.rs"] {
+            assert!(scanned.iter().any(|r| *r == sub), "{sub} not scanned: the scan must recurse into src/ subdirectories");
+        }
+        for t in ["testutil.rs", "history/tests.rs", "tpl/tests.rs", "mcp/denied_tests.rs", "mcp/page_consent_tests.rs"] {
+            assert!(test_only.contains(t), "{t} is a #[cfg(test)] module file but was not recognised: {test_only:?}");
+        }
+        assert!(!test_only.iter().any(|r| r == "main.rs" || r == "mcp/bridge.rs" || r == "history/vfs.rs"), "production file taken for test code: {test_only:?}");
+        assert!(scanned.len() > 80, "scanned {} files", scanned.len());
+        let (mut bad, mut used) = (Vec::new(), vec![Vec::new(); allowed.len()]);
+        for name in &scanned {
+            for (n, l) in code(&text[name.as_str()]) {
+                let t = l.trim_start();
+                if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") || l.contains("vaultfs::") {
+                    continue;
+                }
+                let hit = reads.iter().any(|r| l.contains(r)) || (l.contains("OpenOptions::new()") && l.contains(".read(true)"));
+                if !hit {
+                    continue;
+                }
+                match allowed.iter().position(|(f, needle, _)| *f == name.as_str() && l.contains(needle)) {
+                    Some(i) => used[i].push(format!("{name}:{n}")),
+                    None => bad.push(format!("{name}:{n}: {}", l.trim())),
+                }
+            }
+        }
+        assert!(bad.is_empty(), "path-based reads outside vaultfs (route them through vaultfs::Vault::read / open_read, or allow-list a NON-vault path by its src-relative file, exact snippet and reason):\n{}", bad.join("\n"));
+        for (i, (f, needle, why)) in allowed.iter().enumerate() {
+            assert!(!used[i].is_empty(), "stale allow-list entry {f}: {needle:?} ({why})");
+            assert!(used[i].len() == 1, "allow-list entry {f}: {needle:?} covers {} lines ({:?}): one entry per raw read", used[i].len(), used[i]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod agent_recovery_tests {
+    use super::*;
+
+    /// Settings › Agent access learns whether File recovery is on for this vault (agent
+    /// edits are refused while it is off; the page says so next to the Edit mode)
+    #[test]
+    fn agent_settings_say_whether_file_recovery_is_on_for_the_vault() {
+        let d = std::env::temp_dir().join(format!("agentfr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".obsidian")).unwrap();
+        let key = mcp::cfg::Key::of(&d);
+        assert_eq!(agent_report(&key, &d)["fileRecovery"], serde_json::json!(true), "on by default");
+        std::fs::write(d.join(settings::CORE_REL), r#"{"file-recovery":false}"#).unwrap();
+        assert_eq!(agent_report(&key, &d)["fileRecovery"], serde_json::json!(false));
+        std::fs::write(d.join(settings::CORE_REL), r#"{"file-recovery":true}"#).unwrap();
+        assert_eq!(agent_report(&key, &d)["fileRecovery"], serde_json::json!(true));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
