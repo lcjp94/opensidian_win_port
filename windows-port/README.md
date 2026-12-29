@@ -36,6 +36,8 @@ Base : `develop` de l'amont (`jpzk/opensidian`), où le portage Windows est fusi
 - 2026-12-22 : `develop` f4808183 (95 commits, surtout Bases P5a : vues Kanban) fusionné dans `windows`, sans conflit ; le code de `windows` = `develop` + #658. 1785 tests verts sous Windows, 0 échec. Le seul nouveau lien symbolique de test (`bases_kanban_drop_move_confined`) est déjà `#[cfg(unix)]`. #658 fusionne toujours proprement.
 - 2026-12-23 : message publié sur #361 : point sur les six PR ouvertes, avec un ordre de lecture proposé (#658 d'abord). Pas de réponse au 2026-12-25.
 - 2026-12-25 : `develop` a3830337 (5 commits, #666 : performances de l'éditeur) fusionné dans `windows`, sans conflit ; le code de `windows` = `develop` + #658. Testé avec les PR ouvertes dans `local/win-dev` (1790 tests verts, 0 échec), pas sur `windows` seule.
+- 2026-12-28 : **1.0 sortie, inutilisable sous Windows** : fenêtre vide « asset not found: index.html » ([#732](https://github.com/jpzk/opensidian/issues/732), corrigé dans `develop` par #733 ; correctif de version annoncé). Ne pas l'installer ; rester sur la version locale.
+- 2026-12-29 : #263 mise à jour sur `develop` 7673bcca (voir le tableau). **#658 fermée par nous** : l'amont a corrigé les mêmes tests (`970977c4`). `windows` contient encore notre version : au prochain `git merge upstream/develop`, conflit attendu dans `basescmd.rs` ; garder celle de l'amont, et retirer nos `#[cfg]` en double dans `pdflinks.rs`.
 
 Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/zero`, des tubes nommés ou jouent sur les droits Unix (`read250_tests` et quelques autres) sont réservés à Unix. Le renforcement #250 n'a pas encore de test Windows à lui.
 
@@ -49,7 +51,6 @@ Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/ze
 | [jpzk/opensidian#360](https://github.com/jpzk/opensidian/pull/360) | canevas : glisser sur le fond déplace la vue, Maj+glisser sélectionne | ouverte |
 | [jpzk/opensidian#361](https://github.com/jpzk/opensidian/pull/361) | `workspace.json` n'est plus réécrit à l'ouverture d'un coffre (attente de 17 s mesurée sous Windows) | à jour sur `develop` (2026-12-08, garde la « boot hold » R28.7 de l'amont + `wsUnchanged`) ; fusionnable |
 | [jpzk/opensidian#371](https://github.com/jpzk/opensidian/pull/371) | plugins : la fenêtre d'Omnisearch (`.prompt` sans `.modal`) a un fond et ne se ferme plus au clic | ouverte |
-| [jpzk/opensidian#658](https://github.com/jpzk/opensidian/pull/658) | tests : les tests de Bases (liens Unix, nom avec `|` et `"`) et de numérotation des pages PDF (Linux seulement) compilent et passent sous Windows | ouverte, en conflit : l'amont a corrigé les mêmes tests le 2026-12-28 (`970977c4`), à fermer |
 
 Quand une PR est fusionnée chez Morglaf ou l'amont, la retirer de ce tableau. Morglaf/opensidian#1 à #12 sont fusionnées (2026-11-28) ; #13 (icône) est fermée.
 
