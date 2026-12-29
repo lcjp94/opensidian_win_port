@@ -44,12 +44,12 @@ Non couvert sous Windows : les tests de #250 qui créent des liens vers `/dev/ze
 | PR | Sujet | État |
 |---|---|---|
 | [jpzk/opensidian#34](https://github.com/jpzk/opensidian/pull/34) | Le portage Windows (branche de Morglaf, que nous menons) | fermée le 2026-12-04 : fusionnée dans `develop` (`da2c0bb`) |
-| [jpzk/opensidian#263](https://github.com/jpzk/opensidian/pull/263) | PDF 3D : avis + lien vers le plan 2D | à jour sur `develop` (2026-12-04, fusion + chemin du plan 2D en `/` sous Windows + liste du dossier via `vaultfs` pour l'audit #250) ; fusionnable |
+| [jpzk/opensidian#263](https://github.com/jpzk/opensidian/pull/263) | PDF 3D : avis + lien vers le plan 2D | à jour sur `develop` 7673bcca (2026-12-29, `ac4ab617` : conflit dans `ui/style.css`, fond des pages PDF passé en variable par l'amont, les deux gardés) ; tests Windows (1806) et CI Linux (run 52508211160) verts ; fusionnable |
 | [jpzk/opensidian#359](https://github.com/jpzk/opensidian/pull/359) | canevas : « Back to previous view » après « Zoom to selection » | à jour sur `develop` (2026-12-20, fusion : les icônes du menu passent par le registre `ui/icons.js`, la ligne prend la clé `backPreviousView` → `arrow-left` de Lucide, déjà dans la table) ; tests Windows (1551) et CI Linux (run 50643130923) verts ; fusionnable |
 | [jpzk/opensidian#360](https://github.com/jpzk/opensidian/pull/360) | canevas : glisser sur le fond déplace la vue, Maj+glisser sélectionne | ouverte |
 | [jpzk/opensidian#361](https://github.com/jpzk/opensidian/pull/361) | `workspace.json` n'est plus réécrit à l'ouverture d'un coffre (attente de 17 s mesurée sous Windows) | à jour sur `develop` (2026-12-08, garde la « boot hold » R28.7 de l'amont + `wsUnchanged`) ; fusionnable |
 | [jpzk/opensidian#371](https://github.com/jpzk/opensidian/pull/371) | plugins : la fenêtre d'Omnisearch (`.prompt` sans `.modal`) a un fond et ne se ferme plus au clic | ouverte |
-| [jpzk/opensidian#658](https://github.com/jpzk/opensidian/pull/658) | tests : les tests de Bases (liens Unix, nom avec `|` et `"`) et de numérotation des pages PDF (Linux seulement) compilent et passent sous Windows | ouverte |
+| [jpzk/opensidian#658](https://github.com/jpzk/opensidian/pull/658) | tests : les tests de Bases (liens Unix, nom avec `|` et `"`) et de numérotation des pages PDF (Linux seulement) compilent et passent sous Windows | ouverte, en conflit : l'amont a corrigé les mêmes tests le 2026-12-28 (`970977c4`), à fermer |
 
 Quand une PR est fusionnée chez Morglaf ou l'amont, la retirer de ce tableau. Morglaf/opensidian#1 à #12 sont fusionnées (2026-11-28) ; #13 (icône) est fermée.
 
